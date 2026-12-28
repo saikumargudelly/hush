@@ -13,10 +13,10 @@ Hush is a single-binary native macOS application (`src/main.rs`) composed of 10 
 | `src/hotkey.rs` | 547 | Pure `HotkeyStateMachine`, global `CGEventTap` listener thread (`hush-hotkey`), `40 ms` timeout watchdog (`hush-hotkey-timer`), `AXIsProcessTrusted` helpers. |
 | `src/audio.rs` | 339 | `cpal` CoreAudio input stream opened only during recording; lock-free `ringbuf::HeapRb<i16>` (8 s headroom) with zero-allocation downmix and fractional linear resampler (`ResamplerState`). |
 | `src/asr.rs` | 1,104 | `AsrWorker` (`hush-asr`), `MappedFile` read-only `mmap` loader, `tinyasr` two-pass integration (`LIVE_BEAM = 2`, `FINAL_BEAM = 4`), `MAX_UTTERANCE_SECS = 120` PCM cap (`AsrEvent::MaxLengthStop`), standalone Silero VAD `SilenceTracker`, `hw.perflevel0.physicalcpu` thread clamping, `malloc_zone_pressure_relief`. |
-| `src/inject.rs` | 1,416 | `TypeWorker` (`hush-typer`), `TypeBackend` trait (real + `FakeBackend` for tests), `CGEvent` Unicode/Backspace/`Return`/`Cmd+V` posting with fixed adaptive pacing (`16/10/5 ms`, `+6 ms` Electron/browser), transient `NSPasteboard` snapshot/restore (`hush-pb-restore`), AX caret rect and smart leading space helpers. |
-| `src/postprocess.rs` | 870 | `PostProcessor` compiling `dictionary.toml` into `AhoCorasick` (`LeftmostLongest`) + `RegexSet`, inline filler/stutter/space/punctuation cleanup, spoken newline commands, chat/IDE/terminal bundle classification, trailing period stripping. |
-| `src/romanize.rs` | 1,375 | Pure rule-based Tier 1 transliteration across 17 script groups (10 Indic/Brahmic Unicode blocks + 7 other scripts). |
-| `src/models_manifest.rs` | 1,344 | Static catalog of 94 `LanguageEntry` items across 37 `.tzf.gz` archives + `silero_vad.onnx.gz`, pack deduplication, `ureq` + `flate2` atomic downloader, `AppConfig` TOML persistence. |
+| `src/inject.rs` | `TypeWorker` (`hush-typer`), `TypeBackend` trait (real + `FakeBackend` for tests), injectable `paste_keycode_resolver` (`UCKeyTranslate` over validated `UCKeyboardLayout` on main thread; fake in tests), `CGEvent` Unicode/Backspace/`Return`/layout-aware `Cmd+V` posting with fixed adaptive pacing (`16/10/5 ms`, `+6 ms` Electron/browser), transient `NSPasteboard` snapshot/restore (`hush-pb-restore`), AX caret rect and smart leading space helpers. |
+| `src/postprocess.rs` | `PostProcessor` compiling `dictionary.toml` into `AhoCorasick` (`LeftmostLongest`) + `RegexSet`, inline filler/stutter/space/punctuation cleanup (preserving `"um"` in `de`/`pt`), spoken newline commands, chat/IDE/terminal bundle classification, trailing period stripping. |
+| `src/romanize.rs` | Pure rule-based Tier 1 transliteration across 17 script groups (10 Indic/Brahmic Unicode blocks + 7 other scripts). |
+| `src/models_manifest.rs` | Static catalog of 94 `LanguageEntry` items across 37 `.tzf.gz` archives + `silero_vad.onnx.gz`, pinned Hugging Face commit with verified SHA-256 digests, pack deduplication, `ureq` + `CommonCrypto` streaming verifier + `flate2` atomic downloader, `AppConfig` TOML persistence. |
 | `src/diag.rs` | 103 | `UtteranceTrace`: lightweight monotonic-clock `stderr` tracer gated behind `HUSH_DIAG=1` (`OnceLock<bool>`). |
 
 ## Thread Topology & Message Flow
@@ -58,7 +58,8 @@ flowchart LR
 - **`AVFoundation`** (linked dynamically, invoked via `objc2::msg_send!`): `AVCaptureDevice.authorizationStatusForMediaType:@"soun"` and `requestAccessForMediaType:completionHandler:`.
 - **`CoreGraphics` (`core-graphics 0.25`)**: `CGEventTap` (`HID`, `HeadInsertEventTap`), `CGEventSource` (`HIDSystemState`), `CGEvent::set_string_from_utf16_unchecked` (chunked at `UNICODE_CHUNK_UTF16 = 16` without splitting UTF-16 surrogate pairs for bulk helper; per-char in `TypeWorker`).
 - **`ApplicationServices` (direct FFI)**: `AXIsProcessTrusted`, `AXIsProcessTrustedWithOptions`, `AXUIElementCreateSystemWide`, `AXUIElementCopyAttributeValue`, `AXUIElementCopyParameterizedAttributeValue` (`AXBoundsForRange`), `AXValueGetValue`.
-- **`CoreFoundation` (`core-foundation 0.10`)**: `CFRunLoop`, `CFRunLoopStop`, `kCFRunLoopCommonModes`, `CFString`, `CFDictionary`, `CFBoolean`, `CFRelease`.
+- **`Carbon` (`HIToolbox`) & `CommonCrypto` (direct FFI)**: `TISCopyCurrentKeyboardLayoutInputSource`, `TISGetInputSourceProperty`, `kTISPropertyUnicodeKeyLayoutData`, `LMGetKbdType`, and `UCKeyTranslate` (called on the main thread only after full `UCKeyboardLayout` bounds/format validation) for layout-aware `Cmd+V`; `CC_SHA256_Init`/`Update`/`Final` (`libSystem`) for streaming download verification.
+- **`CoreFoundation` (`core-foundation 0.10`)**: `CFRunLoop`, `CFRunLoopStop`, `kCFRunLoopCommonModes`, `CFString`, `CFDictionary`, `CFBoolean`, `CFDataGetTypeID`/`CFDataGetLength`/`CFDataGetBytePtr`, `CFRelease`.
 - **`cpal 0.18`**: CoreAudio input capture supporting `I16`, `F32`, and `U16` stream formats.
 - **Autorelease discipline**: `objc2::rc::autoreleasepool` wraps GCD event draining (`drain_events_trampoline`), `capture_frontmost_app()`, `copy_to_clipboard()`, `inject_text()`, `RealTypeBackend::post_paste()`, and `hush-pb-restore`.
 
@@ -74,8 +75,8 @@ flowchart LR
 
 ## Security & Privacy Model
 
-- **Zero audio/text egress**: `ureq` (`rustls`, gzip, connect timeout `15 s`, body timeout `300 s`) is invoked strictly inside `download_selected_languages_to` against `https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/`.
-- **Atomic file writes**: Downloaded archives gunzip into `<local_file>.tmp`, rename atomically into `<local_file>`, and remove `.gz` unconditionally. LaunchAgent plist writes to `*.plist.tmp` and renames atomically with XML-escaped executable path.
+- **Zero audio/text egress**: `ureq` (`rustls`, gzip, connect timeout `15 s`, body timeout `300 s`) is invoked strictly inside `download_selected_languages_to` against `https://huggingface.co/TelegramMessenger/TinyASR/resolve/7a22af6ecb5b28aab96afb92be6b528b079a4d7d/models/`.
+- **Verified atomic file writes**: Downloads stream through `CommonCrypto` `CC_SHA256_*` and must match the pinned `lfs.oid` digest before decompression; on mismatch, `.gz` is removed and any existing installed pack is untouched. Validated archives gunzip into `<local_file>.tmp`, rename atomically into `<local_file>`, and remove `.gz` unconditionally. LaunchAgent plist writes to `*.plist.tmp` and renames atomically with XML-escaped executable path.
 - **Transient pasteboard isolation**: Paste fallback tags entries with `org.nspasteboard.TransientType` so clipboard managers ignore them, and restores all original pasteboard UTIs/bytes after `200 ms` only if `pb.changeCount()` still matches.
 - **No persistence of dictation history**: `recent_dictations` keeps at most 5 entries in memory only. Diagnostic `stderr` output (which includes transcript text) is disabled unless `HUSH_DIAG=1` is explicitly set (see [OPERATIONS.md](OPERATIONS.md)).
 - **Focus validation**: Every injection step verifies the frontmost `pid` matches the app captured at dictation start.

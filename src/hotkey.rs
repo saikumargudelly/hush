@@ -195,6 +195,16 @@ impl HotkeyStateMachine {
     }
 }
 
+/// Returns `true` when `Escape` with these `CGEventFlags` bits should cancel active dictation.
+/// `Option` stays allowed because Right Option may still be held during push-to-talk;
+/// `Shift`, `Control`, and `Command` belong to shortcuts for the focused app.
+pub fn is_escape_cancel(flags_bits: u64) -> bool {
+    let disallowed = CGEventFlags::CGEventFlagShift.bits()
+        | CGEventFlags::CGEventFlagControl.bits()
+        | CGEventFlags::CGEventFlagCommand.bits();
+    (flags_bits & disallowed) == 0
+}
+
 /// Handle to the running global hotkey `CGEventTap` thread.
 pub struct HotkeyListener {
     stop_flag: Arc<AtomicBool>,
@@ -306,14 +316,17 @@ impl HotkeyListener {
 
                             if raw_type == CGEventType::KeyDown as u32 {
                                 if keycode == KEYCODE_ESCAPE {
-                                    let action = state_thread
-                                        .lock()
-                                        .ok()
-                                        .and_then(|mut sm| sm.on_escape(now));
-                                    if let Some(a) = action {
-                                        action_thread(a);
-                                        return CallbackResult::Drop;
+                                    if is_escape_cancel(event.get_flags().bits()) {
+                                        let action = state_thread
+                                            .lock()
+                                            .ok()
+                                            .and_then(|mut sm| sm.on_escape(now));
+                                        if let Some(a) = action {
+                                            action_thread(a);
+                                            return CallbackResult::Drop;
+                                        }
                                     }
+                                    return CallbackResult::Keep;
                                 } else if keycode != KEYCODE_RIGHT_OPTION
                                     && keycode != KeyCode::FUNCTION as i64
                                 {
@@ -543,5 +556,22 @@ mod tests {
         );
         assert_eq!(sm.on_right_option_up(t0 + Duration::from_millis(200)), None);
         assert!(!sm.is_active());
+    }
+
+    #[test]
+    fn escape_cancel_respects_modifiers() {
+        assert!(is_escape_cancel(0));
+        assert!(is_escape_cancel(CGEventFlags::CGEventFlagAlternate.bits()));
+        assert!(is_escape_cancel(
+            CGEventFlags::CGEventFlagAlphaShift.bits()
+                | CGEventFlags::CGEventFlagSecondaryFn.bits()
+                | CGEventFlags::CGEventFlagNumericPad.bits()
+        ));
+        assert!(!is_escape_cancel(CGEventFlags::CGEventFlagShift.bits()));
+        assert!(!is_escape_cancel(CGEventFlags::CGEventFlagControl.bits()));
+        assert!(!is_escape_cancel(CGEventFlags::CGEventFlagCommand.bits()));
+        assert!(!is_escape_cancel(
+            CGEventFlags::CGEventFlagAlternate.bits() | CGEventFlags::CGEventFlagCommand.bits()
+        ));
     }
 }

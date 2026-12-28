@@ -15,7 +15,8 @@ Implemented in `src/hotkey.rs` via a `CGEventTap` listening to `FlagsChanged` an
 | Right Option down (in `AwaitSecondTap`) | After `450 ms` (if timer hasn't fired) | `StartPushToTalk` | Pass through (`Keep`) |
 | Watchdog poll (in `AwaitSecondTap`) | `> 450 ms` since release (`40 ms` tick) | `Cancel` (single quick tap) | N/A |
 | Right Option down (in `HandsFree`) | — | `StopHandsFree` (waits for release) | Pass through (`Keep`) |
-| Escape down | Any active mode (`PushToTalk`, `AwaitSecondTap`, `HandsFree`) | `Cancel` | Swallowed (`Drop`) |
+| Escape down (no `Shift`/`Control`/`Command`) | Any active mode (`PushToTalk`, `AwaitSecondTap`, `HandsFree`) | `Cancel` | Swallowed (`Drop`) |
+| Escape down (with `Shift`, `Control`, or `Command`) | Any mode | Ignored (app shortcut) | Pass through (`Keep`) |
 | Any other key (except `KeyCode::FUNCTION` and Right Option) | Within `300 ms` of Right Option down in `PushToTalk` | `Cancel` (preserves Option+key shortcuts) | Pass through (`Keep`) |
 
 If macOS disables the tap (`TAP_DISABLED_BY_TIMEOUT = 0xFFFF_FFFE` or `TAP_DISABLED_BY_USER_INPUT = 0xFFFF_FFFF`), the listener immediately calls `CGEventTapEnable(port, true)`.
@@ -69,7 +70,7 @@ When recording stops (`FinishSession`):
 | Mode | Mechanism | Restore / Pacing |
 | :--- | :--- | :--- |
 | Key-by-key (`CGEvent`) | One Unicode `CGEvent` pair per `char` with cleared modifier flags | Adaptive per-char delay based on remaining queued chars; `+6 ms` for 27 Electron/browser bundle IDs |
-| Transient paste (`Cmd+V`) | Snapshots all `NSPasteboardItem` UTIs/bytes, writes string + `org.nspasteboard.TransientType`, posts `Cmd+V` | Sleeps `35 ms` settle before optional `Return`; restores snapshot after `200 ms` if `pb.changeCount()` is unchanged |
+| Transient paste (`Cmd+V`) | Snapshots all `NSPasteboardItem` UTIs/bytes, writes string + `org.nspasteboard.TransientType`, posts layout-aware `Cmd+V` (`UCKeyTranslate` over validated `UCKeyboardLayout`, fallback `KeyCode::ANSI_V`) | Sleeps `35 ms` settle before optional `Return`; restores snapshot after `200 ms` if `pb.changeCount()` is unchanged |
 
 Fixed adaptive `CGEvent` per-character delays `(<=12 pending, 13..=28 pending, >28 pending)`:
 
@@ -95,7 +96,7 @@ If `true` and the emitted text does not already start with whitespace, a single 
 `PostProcessor` (`src/postprocess.rs`) compiles `dictionary.toml` once at startup:
 
 1. **Pass 1 (`AhoCorasick`, `ascii_case_insensitive`, `LeftmostLongest`)**: Single scan over `[replacements]`, `fillers` (default `["um", "uh", "erm", "hmm"]`), and built-in spoken commands. Partial-word matches are rejected and advance by one Unicode scalar so inner valid words remain matchable.
-   - When `remove_fillers = true`: removes listed fillers (respecting `-` and `'` as word-adjacent chars), removes consecutive case-insensitive duplicate words (stutters), and preserves sentence-start capitalization for the following word unless the target app is a terminal or IDE.
+   - When `remove_fillers = true`: removes listed fillers (respecting `-` and `'` as word-adjacent chars, except `"um"` when `language_code`'s primary subtag is `de` or `pt`), removes consecutive case-insensitive duplicate words (stutters), and preserves sentence-start capitalization for the following word unless the target app is a terminal or IDE.
    - Inline spacing cleanup collapses duplicate spaces and trims whitespace before `, . ? ! ; :`.
    - **Spoken commands** (always active even when `remove_fillers = false`):
      - `"new paragraph"` → `"\n\n"`

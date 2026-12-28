@@ -48,7 +48,7 @@ Loaded and compiled once at startup by `PostProcessor::load()` (`src/postprocess
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `fillers` | `Vec<String>` | `["um", "uh", "erm", "hmm"]` | Case-insensitive standalone filler tokens stripped when `remove_fillers = true`. |
+| `fillers` | `Vec<String>` | `["um", "uh", "erm", "hmm"]` | Case-insensitive standalone filler tokens stripped when `remove_fillers = true` (`"um"` is preserved when `language_code`'s primary subtag is `de` or `pt`). |
 | `[replacements]` | `BTreeMap<String, String>` | `{}` | Case-insensitive `AhoCorasick` (`LeftmostLongest`) literal substitutions. |
 | `[[regex]]` | `Vec<{ pattern, replace }>` | `[]` | Post-Pass-1 regex replacements gated by a `RegexSet`, applied in declaration order. |
 
@@ -86,8 +86,9 @@ Path: `~/Library/LaunchAgents/com.saikumargudelly.hush.plist` (`LAUNCH_AGENT_LAB
 
 ## 5. Hugging Face Language Pack Manifest
 
-Base URL: `https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/`
+Base URL: `https://huggingface.co/TelegramMessenger/TinyASR/resolve/7a22af6ecb5b28aab96afb92be6b528b079a4d7d/models/`
 
+- Pinned integrity: `VAD_PACK_SHA256` and `PACK_SHA256` (37 entries) store the verified lowercase SHA-256 (`lfs.oid`) digests for all compressed archives at that commit; downloads must match before decompression.
 - Shared VAD: `silero_vad.onnx.gz` → `silero_vad.onnx` (`1,936,861 B` compressed / `2,204,103 B` decompressed).
 - Language catalog: `LANGUAGES` in `src/models_manifest.rs` contains **94** `LanguageEntry` records mapped to **37** unique `.tzf.gz` archives (`1,324,374,751 B` total compressed across all 37 packs; each pack is ~30.1–39.7 MB compressed).
 - Each `LanguageEntry` defines `code`, `name`, `native_name`, `pack_file` (`<name>.tzf.gz`), `local_file` (`<name>.tzf`), and `pack_bytes` (exact compressed byte count used for progress totals).

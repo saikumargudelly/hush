@@ -5,7 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and vers
 
 ## [Unreleased]
 
+### Added
+- Language-aware filler exclusion: `"um"` is preserved for German (`de`) and Portuguese (`pt`), including regional BCP-47 subtags (`de-*`, `pt-*`).
+- Keyboard-layout-aware `Cmd+V` keycode resolution via `Carbon`/`HIToolbox` (`UCKeyTranslate`) on the main thread with full `UCKeyboardLayout` bounds/format validation before any FFI call and an injectable resolver on `TypeWorker` so unit tests never call TIS APIs.
+- Pinned `TelegramMessenger/TinyASR` Hugging Face commit (`7a22af6ecb5b28aab96afb92be6b528b079a4d7d`) and streaming `CommonCrypto` SHA-256 verification for all 37 `.tzf.gz` archives and `silero_vad.onnx.gz` before decompression (leaving any existing installed pack untouched on mismatch).
+
 ### Changed
+- Modifier-aware `Escape` cancellation: `Shift+Escape`, `Control+Escape`, and `Command+Escape` now pass through to the focused app without cancelling active dictation (`Option+Escape` remains allowed during push-to-talk).
 - Gated `UtteranceTrace` (`src/diag.rs`) and `[hush-timing]` (`src/asr.rs`) `stderr` output behind `HUSH_DIAG=1` (silent by default).
 - Fixed `CGEvent` character pacing at `16 / 10 / 5 ms` (previously the `fast` preset), retaining the `+6 ms`/char Electron/browser bump.
 

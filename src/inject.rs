@@ -376,7 +376,7 @@ trait TypeBackend: Send + 'static {
     fn frontmost_pid(&self) -> Option<i32>;
     fn post_backspace(&mut self) -> Result<(), ()>;
     fn post_char(&mut self, ch: char) -> Result<(), ()>;
-    fn post_paste(&mut self, text: &str) -> Result<(), ()>;
+    fn post_paste(&mut self, text: &str, paste_keycode: u16) -> Result<(), ()>;
     fn post_newline(&mut self, shift: bool) -> Result<(), ()>;
     fn post_return(&mut self) -> Result<(), ()>;
     fn copy_to_clipboard(&mut self, text: &str);
@@ -412,14 +412,14 @@ impl<F: Fn(u64, bool) + Send + 'static> TypeBackend for RealTypeBackend<F> {
         Ok(())
     }
 
-    fn post_paste(&mut self, text: &str) -> Result<(), ()> {
+    fn post_paste(&mut self, text: &str, paste_keycode: u16) -> Result<(), ()> {
         let (saved_items, change_count) = autoreleasepool(|_| {
             let pb = NSPasteboard::generalPasteboard();
             let saved = snapshot_pasteboard(&pb);
             let count = write_transient_text(&pb, text);
             (saved, count)
         });
-        if post_cmd_v().is_err() {
+        if post_cmd_v(paste_keycode).is_err() {
             copy_to_clipboard(text);
             return Err(());
         }
@@ -476,6 +476,7 @@ enum TypeJob {
         shift_return: bool,
         slow_app: bool,
         use_paste: bool,
+        paste_keycode: u16,
     },
     Enter {
         session_id: u64,
@@ -491,15 +492,27 @@ pub struct TypeWorker {
     tx: Sender<TypeJob>,
     pending_chars: Arc<AtomicUsize>,
     paste_fallback_chars: Arc<AtomicUsize>,
+    paste_keycode_resolver: fn() -> u16,
     join: Option<JoinHandle<()>>,
 }
 
 impl TypeWorker {
     pub fn spawn(on_focus_lost: impl Fn(u64, bool) + Send + 'static) -> Self {
-        Self::spawn_with_backend(RealTypeBackend { on_focus_lost })
+        Self::spawn_with_backend_and_resolver(
+            RealTypeBackend { on_focus_lost },
+            current_paste_keycode,
+        )
     }
 
-    fn spawn_with_backend(mut backend: impl TypeBackend) -> Self {
+    #[cfg(test)]
+    fn spawn_with_backend(backend: impl TypeBackend) -> Self {
+        Self::spawn_with_backend_and_resolver(backend, default_paste_keycode)
+    }
+
+    fn spawn_with_backend_and_resolver(
+        mut backend: impl TypeBackend,
+        paste_keycode_resolver: fn() -> u16,
+    ) -> Self {
         let (tx, rx) = mpsc::channel::<TypeJob>();
         let pending_chars = Arc::new(AtomicUsize::new(0));
         let pending_bg = Arc::clone(&pending_chars);
@@ -526,6 +539,7 @@ impl TypeWorker {
                             shift_return,
                             slow_app,
                             use_paste,
+                            paste_keycode,
                         } => {
                             let mut remaining = append.chars().count();
                             if aborted_session == Some(session_id) {
@@ -570,7 +584,7 @@ impl TypeWorker {
                                     sub_pending(&pending_bg, remaining);
                                     continue;
                                 }
-                                let pasted = backend.post_paste(&append);
+                                let pasted = backend.post_paste(&append, paste_keycode);
                                 sub_pending(&pending_bg, remaining);
                                 if pasted.is_ok() {
                                     backend.sleep(PASTE_SETTLE_DELAY);
@@ -646,6 +660,7 @@ impl TypeWorker {
             tx,
             pending_chars,
             paste_fallback_chars,
+            paste_keycode_resolver,
             join: Some(join),
         }
     }
@@ -686,6 +701,11 @@ impl TypeWorker {
         let slow_app = is_electron_or_browser(bundle_id);
         let threshold = self.paste_fallback_chars.load(Ordering::Relaxed);
         let use_paste = is_final && should_paste_fallback(&append, bundle_id, threshold);
+        let paste_keycode = if use_paste {
+            (self.paste_keycode_resolver)()
+        } else {
+            KeyCode::ANSI_V
+        };
         if let Some(t) = trace {
             let mode = if use_paste { "paste" } else { "cgevent" };
             t.typeworker_enqueue(mode, is_final, &append);
@@ -700,6 +720,7 @@ impl TypeWorker {
             shift_return,
             slow_app,
             use_paste,
+            paste_keycode,
         });
     }
 
@@ -901,7 +922,7 @@ pub fn inject_text(text: &str, expected_app: Option<&ActiveApp>) -> InjectOutcom
         (saved, count)
     });
 
-    if post_cmd_v().is_err() {
+    if post_cmd_v(current_paste_keycode()).is_err() {
         copy_to_clipboard(text);
         return InjectOutcome::CopiedError;
     }
@@ -978,10 +999,314 @@ fn restore_pasteboard(pb: &NSPasteboard, saved_items: &[SavedPasteboardItem]) {
     let _ = pb.writeObjects(&writing_array);
 }
 
-fn post_cmd_v() -> Result<(), ()> {
+const K_UC_KEY_LAYOUT_HEADER_FORMAT: u16 = 0x1002;
+const K_UC_KEY_LAYOUT_FEATURE_INFO_FORMAT: u16 = 0x2001;
+const K_UC_KEY_MODIFIERS_TO_TABLE_NUM_FORMAT: u16 = 0x3001;
+const K_UC_KEY_TO_CHAR_TABLE_INDEX_FORMAT: u16 = 0x4001;
+const K_UC_KEY_STATE_RECORDS_INDEX_FORMAT: u16 = 0x5001;
+const K_UC_KEY_STATE_TERMINATORS_FORMAT: u16 = 0x6001;
+const K_UC_KEY_SEQUENCE_DATA_INDEX_FORMAT: u16 = 0x7001;
+const K_UC_KEY_ACTION_DOWN: u16 = 0;
+const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK: u32 = 1;
+const CMD_KEY_MODIFIER: u32 = 1; // (cmdKey >> 8) & 0xFF, where cmdKey = 1 << 8.
+
+#[cfg(test)]
+fn default_paste_keycode() -> u16 {
+    KeyCode::ANSI_V
+}
+
+fn read_u16_ne(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let slice = bytes.get(offset..end)?;
+    Some(u16::from_ne_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_ne(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    Some(u32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn validate_keyboard_layout(layout_bytes: &[u8]) -> bool {
+    let len = layout_bytes.len();
+    if len < 40 || !(layout_bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<u32>()) {
+        return false;
+    }
+    if read_u16_ne(layout_bytes, 0) != Some(K_UC_KEY_LAYOUT_HEADER_FORMAT) {
+        return false;
+    }
+    let Some(feature_off) = read_u32_ne(layout_bytes, 4).map(|v| v as usize) else {
+        return false;
+    };
+    if feature_off != 0
+        && (feature_off.checked_add(8).is_none_or(|end| end > len)
+            || read_u16_ne(layout_bytes, feature_off) != Some(K_UC_KEY_LAYOUT_FEATURE_INFO_FORMAT))
+    {
+        return false;
+    }
+    let Some(type_count) = read_u32_ne(layout_bytes, 8).map(|v| v as usize) else {
+        return false;
+    };
+    if type_count == 0 {
+        return false;
+    }
+    let Some(headers_end) = type_count
+        .checked_mul(28)
+        .and_then(|bytes| bytes.checked_add(12))
+    else {
+        return false;
+    };
+    if headers_end > len {
+        return false;
+    }
+
+    for idx in 0..type_count {
+        let base = 12 + idx * 28;
+        let Some(mod_off) = read_u32_ne(layout_bytes, base + 8).map(|v| v as usize) else {
+            return false;
+        };
+        let Some(char_idx_off) = read_u32_ne(layout_bytes, base + 12).map(|v| v as usize) else {
+            return false;
+        };
+        let Some(state_rec_off) = read_u32_ne(layout_bytes, base + 16).map(|v| v as usize) else {
+            return false;
+        };
+        let Some(state_term_off) = read_u32_ne(layout_bytes, base + 20).map(|v| v as usize) else {
+            return false;
+        };
+        let Some(seq_off) = read_u32_ne(layout_bytes, base + 24).map(|v| v as usize) else {
+            return false;
+        };
+
+        // Required UCKeyModifiersToTableNum table.
+        if mod_off == 0
+            || read_u16_ne(layout_bytes, mod_off) != Some(K_UC_KEY_MODIFIERS_TO_TABLE_NUM_FORMAT)
+        {
+            return false;
+        }
+        let Some(mod_count) = read_u32_ne(layout_bytes, mod_off + 4).map(|v| v as usize) else {
+            return false;
+        };
+        if mod_off
+            .checked_add(8)
+            .and_then(|s| s.checked_add(mod_count))
+            .is_none_or(|end| end > len)
+        {
+            return false;
+        }
+
+        // Required UCKeyToCharTableIndex and its referenced keyToCharData tables.
+        if char_idx_off == 0
+            || read_u16_ne(layout_bytes, char_idx_off) != Some(K_UC_KEY_TO_CHAR_TABLE_INDEX_FORMAT)
+        {
+            return false;
+        }
+        let Some(table_size) = read_u16_ne(layout_bytes, char_idx_off + 2).map(|v| v as usize)
+        else {
+            return false;
+        };
+        let Some(table_count) = read_u32_ne(layout_bytes, char_idx_off + 4).map(|v| v as usize)
+        else {
+            return false;
+        };
+        if table_size == 0 || table_count == 0 {
+            return false;
+        }
+        let Some(offsets_end) = table_count
+            .checked_mul(4)
+            .and_then(|b| b.checked_add(8))
+            .and_then(|b| char_idx_off.checked_add(b))
+        else {
+            return false;
+        };
+        if offsets_end > len {
+            return false;
+        }
+        let Some(table_bytes) = table_size.checked_mul(2) else {
+            return false;
+        };
+        for t in 0..table_count {
+            let Some(t_off) =
+                read_u32_ne(layout_bytes, char_idx_off + 8 + t * 4).map(|v| v as usize)
+            else {
+                return false;
+            };
+            if t_off.checked_add(table_bytes).is_none_or(|end| end > len) {
+                return false;
+            }
+        }
+
+        // Optional UCKeyStateRecordsIndex.
+        if state_rec_off != 0 {
+            if read_u16_ne(layout_bytes, state_rec_off) != Some(K_UC_KEY_STATE_RECORDS_INDEX_FORMAT)
+            {
+                return false;
+            }
+            let Some(rec_count) = read_u16_ne(layout_bytes, state_rec_off + 2).map(|v| v as usize)
+            else {
+                return false;
+            };
+            let Some(recs_end) = rec_count
+                .checked_mul(4)
+                .and_then(|b| b.checked_add(4))
+                .and_then(|b| state_rec_off.checked_add(b))
+            else {
+                return false;
+            };
+            if recs_end > len {
+                return false;
+            }
+            for r in 0..rec_count {
+                let Some(r_off) =
+                    read_u32_ne(layout_bytes, state_rec_off + 4 + r * 4).map(|v| v as usize)
+                else {
+                    return false;
+                };
+                if r_off >= len {
+                    return false;
+                }
+            }
+        }
+
+        // Optional UCKeyStateTerminators.
+        if state_term_off != 0 {
+            if read_u16_ne(layout_bytes, state_term_off) != Some(K_UC_KEY_STATE_TERMINATORS_FORMAT)
+            {
+                return false;
+            }
+            let Some(term_count) =
+                read_u16_ne(layout_bytes, state_term_off + 2).map(|v| v as usize)
+            else {
+                return false;
+            };
+            let Some(terms_end) = term_count
+                .checked_mul(2)
+                .and_then(|b| b.checked_add(4))
+                .and_then(|b| state_term_off.checked_add(b))
+            else {
+                return false;
+            };
+            if terms_end > len {
+                return false;
+            }
+        }
+
+        // Optional UCKeySequenceDataIndex.
+        if seq_off != 0 {
+            if read_u16_ne(layout_bytes, seq_off) != Some(K_UC_KEY_SEQUENCE_DATA_INDEX_FORMAT) {
+                return false;
+            }
+            let Some(seq_count) = read_u16_ne(layout_bytes, seq_off + 2).map(|v| v as usize) else {
+                return false;
+            };
+            let Some(offsets_count) = seq_count.checked_add(1) else {
+                return false;
+            };
+            let Some(seq_hdr_end) = offsets_count
+                .checked_mul(2)
+                .and_then(|b| b.checked_add(4))
+                .and_then(|b| seq_off.checked_add(b))
+            else {
+                return false;
+            };
+            if seq_hdr_end > len {
+                return false;
+            }
+            let max_rel = len - seq_off;
+            for s in 0..offsets_count {
+                let Some(rel_off) =
+                    read_u16_ne(layout_bytes, seq_off + 4 + s * 2).map(|v| v as usize)
+                else {
+                    return false;
+                };
+                if rel_off > max_rel {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
+}
+
+fn resolve_paste_keycode_with(
+    layout_bytes: &[u8],
+    mut translate: impl FnMut(u16) -> Option<char>,
+) -> u16 {
+    if !validate_keyboard_layout(layout_bytes) {
+        return KeyCode::ANSI_V;
+    }
+    if translate(KeyCode::ANSI_V) == Some('v') {
+        return KeyCode::ANSI_V;
+    }
+    for keycode in 0..128u16 {
+        if keycode == KeyCode::ANSI_V {
+            continue;
+        }
+        if translate(keycode) == Some('v') {
+            return keycode;
+        }
+    }
+    KeyCode::ANSI_V
+}
+
+/// Resolve the virtual keycode that produces `'v'` under Command for the active keyboard layout.
+/// Must be called on the main thread (never from `hush-typer` or unit tests).
+pub fn current_paste_keycode() -> u16 {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let source = TISCopyCurrentKeyboardLayoutInputSource();
+        if source.is_null() {
+            return KeyCode::ANSI_V;
+        }
+        let prop = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+        let result = if !prop.is_null() && CFGetTypeID(prop) == CFDataGetTypeID() {
+            let len = CFDataGetLength(prop);
+            let ptr = CFDataGetBytePtr(prop);
+            if len > 0 && !ptr.is_null() {
+                let bytes = std::slice::from_raw_parts(ptr, len as usize);
+                let kbd_type = u32::from(LMGetKbdType());
+                resolve_paste_keycode_with(bytes, |keycode| {
+                    let mut dead_key_state: u32 = 0;
+                    let mut actual_len: usize = 0;
+                    let mut chars = [0u16; 4];
+                    let status = UCKeyTranslate(
+                        bytes.as_ptr() as *const c_void,
+                        keycode,
+                        K_UC_KEY_ACTION_DOWN,
+                        CMD_KEY_MODIFIER,
+                        kbd_type,
+                        K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK,
+                        &mut dead_key_state,
+                        chars.len(),
+                        &mut actual_len,
+                        chars.as_mut_ptr(),
+                    );
+                    if status == 0 && actual_len == 1 {
+                        char::from_u32(u32::from(chars[0]))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                KeyCode::ANSI_V
+            }
+        } else {
+            KeyCode::ANSI_V
+        };
+        CFRelease(source);
+        result
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        KeyCode::ANSI_V
+    }
+}
+
+fn post_cmd_v(keycode: u16) -> Result<(), ()> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)?;
-    let key_down = CGEvent::new_keyboard_event(source.clone(), KeyCode::ANSI_V, true)?;
-    let key_up = CGEvent::new_keyboard_event(source, KeyCode::ANSI_V, false)?;
+    let key_down = CGEvent::new_keyboard_event(source.clone(), keycode, true)?;
+    let key_up = CGEvent::new_keyboard_event(source, keycode, false)?;
     key_down.set_flags(CGEventFlags::CGEventFlagCommand);
     key_up.set_flags(CGEventFlags::CGEventFlagCommand);
     key_down.post(CGEventTapLocation::HID);
@@ -1023,6 +1348,35 @@ unsafe extern "C" {
     fn AXValueGetValue(value: CFTypeRef, value_type: u32, value_ptr: *mut c_void) -> bool;
 }
 
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFDataGetTypeID() -> usize;
+    fn CFDataGetLength(the_data: CFTypeRef) -> isize;
+    fn CFDataGetBytePtr(the_data: CFTypeRef) -> *const u8;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    static kTISPropertyUnicodeKeyLayoutData: CFTypeRef;
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> CFTypeRef;
+    fn TISGetInputSourceProperty(input_source: CFTypeRef, property_key: CFTypeRef) -> CFTypeRef;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        key_layout_ptr: *const c_void,
+        virtual_key_code: u16,
+        key_action: u16,
+        modifier_key_state: u32,
+        keyboard_type: u32,
+        key_translate_options: u32,
+        dead_key_state: *mut u32,
+        max_string_length: usize,
+        actual_string_length: *mut usize,
+        unicode_string: *mut u16,
+    ) -> i32;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1037,6 +1391,7 @@ mod tests {
         returns: usize,
         trace: Vec<String>,
         copied: Vec<String>,
+        paste_keycodes: Vec<u16>,
         focus_lost_events: Vec<(u64, bool)>,
         sleeps: Vec<Duration>,
     }
@@ -1077,9 +1432,10 @@ mod tests {
             Ok(())
         }
 
-        fn post_paste(&mut self, text: &str) -> Result<(), ()> {
+        fn post_paste(&mut self, text: &str, paste_keycode: u16) -> Result<(), ()> {
             let mut ops = self.ops.lock().unwrap();
             ops.chars.push_str(text);
+            ops.paste_keycodes.push(paste_keycode);
             ops.trace.push(format!("paste:{text}"));
             Ok(())
         }
@@ -1412,5 +1768,133 @@ mod tests {
         assert!(ops2.trace.is_empty());
         assert_eq!(ops2.copied, vec!["never paste this"]);
         assert_eq!(ops2.focus_lost_events, vec![(13, true)]);
+    }
+
+    fn build_minimal_valid_layout() -> Vec<u32> {
+        // Offsets in bytes:
+        // 0..12: UCKeyboardLayout header (format=0x1002, version=0x0100, feature_off=0, type_count=1)
+        // 12..40: UCKeyboardTypeHeader (mod_off=40, char_idx_off=52, optional offsets=0)
+        // 40..52: UCKeyModifiersToTableNum (format=0x3001, default=0, count=1, tableNum=[0] + 3 pad)
+        // 52..64: UCKeyToCharTableIndex (format=0x4001, table_size=1, table_count=1, table_off=[64])
+        // 64..68: keyToCharData (1 u16 entry + 2 pad)
+        let mut buf = [0u8; 68];
+        buf[0..2].copy_from_slice(&K_UC_KEY_LAYOUT_HEADER_FORMAT.to_ne_bytes());
+        buf[2..4].copy_from_slice(&0x0100u16.to_ne_bytes());
+        buf[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        // UCKeyboardTypeHeader at 12
+        buf[20..24].copy_from_slice(&40u32.to_ne_bytes()); // keyModifiersToTableNumOffset
+        buf[24..28].copy_from_slice(&52u32.to_ne_bytes()); // keyToCharTableIndexOffset
+        // UCKeyModifiersToTableNum at 40
+        buf[40..42].copy_from_slice(&K_UC_KEY_MODIFIERS_TO_TABLE_NUM_FORMAT.to_ne_bytes());
+        buf[44..48].copy_from_slice(&1u32.to_ne_bytes());
+        // UCKeyToCharTableIndex at 52
+        buf[52..54].copy_from_slice(&K_UC_KEY_TO_CHAR_TABLE_INDEX_FORMAT.to_ne_bytes());
+        buf[54..56].copy_from_slice(&1u16.to_ne_bytes()); // keyToCharTableSize
+        buf[56..60].copy_from_slice(&1u32.to_ne_bytes()); // keyToCharTableCount
+        buf[60..64].copy_from_slice(&64u32.to_ne_bytes()); // keyToCharTableOffsets[0]
+        // Pack into Vec<u32> to guarantee 4-byte alignment.
+        buf.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_ne_bytes(*c))
+            .collect()
+    }
+
+    fn as_bytes(words: &[u32]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) }
+    }
+
+    #[test]
+    fn layout_validation_rejects_invalid_bytes_before_translate() {
+        let mut called = 0usize;
+        let assert_rejected = |bytes: &[u8], called: &mut usize| {
+            let key = resolve_paste_keycode_with(bytes, |_| {
+                *called += 1;
+                Some('v')
+            });
+            assert_eq!(key, KeyCode::ANSI_V);
+        };
+
+        assert_rejected(&[], &mut called);
+        assert_rejected(&[0x02, 0x10, 0x00, 0x01], &mut called);
+
+        let mut bad_magic = build_minimal_valid_layout();
+        bad_magic[0] = 0x0100_DEAD;
+        assert_rejected(as_bytes(&bad_magic), &mut called);
+
+        let mut bad_type_count = build_minimal_valid_layout();
+        bad_type_count[2] = 100;
+        assert_rejected(as_bytes(&bad_type_count), &mut called);
+
+        let mut bad_table_off = build_minimal_valid_layout();
+        bad_table_off[15] = 9999; // keyToCharTableOffsets[0] out of bounds
+        assert_rejected(as_bytes(&bad_table_off), &mut called);
+
+        let mut bad_mod_off = build_minimal_valid_layout();
+        bad_mod_off[5] = 9999; // keyModifiersToTableNumOffset out of bounds
+        assert_rejected(as_bytes(&bad_mod_off), &mut called);
+
+        // Misaligned valid bytes must also be rejected before translate.
+        let valid_words = build_minimal_valid_layout();
+        let valid_bytes = as_bytes(&valid_words);
+        let mut shifted = vec![0u8; valid_bytes.len() + 1];
+        shifted[1..].copy_from_slice(valid_bytes);
+        assert_rejected(&shifted[1..], &mut called);
+
+        assert_eq!(
+            called, 0,
+            "translator must never be called for invalid layout bytes"
+        );
+    }
+
+    #[test]
+    fn layout_resolver_checks_ansi_v_first_and_supports_remapped_key() {
+        let valid_words = build_minimal_valid_layout();
+        let valid_bytes = as_bytes(&valid_words);
+
+        let mut probed = Vec::new();
+        let qwerty = resolve_paste_keycode_with(valid_bytes, |kc| {
+            probed.push(kc);
+            (kc == KeyCode::ANSI_V).then_some('v')
+        });
+        assert_eq!(qwerty, KeyCode::ANSI_V);
+        assert_eq!(probed, vec![KeyCode::ANSI_V]);
+
+        let mut probed_dvorak = Vec::new();
+        let dvorak = resolve_paste_keycode_with(valid_bytes, |kc| {
+            probed_dvorak.push(kc);
+            (kc == 47).then_some('v')
+        });
+        assert_eq!(dvorak, 47);
+        assert_eq!(probed_dvorak[0], KeyCode::ANSI_V);
+    }
+
+    #[test]
+    fn type_worker_uses_injected_paste_keycode_resolver() {
+        fn fake_dvorak_keycode() -> u16 {
+            47
+        }
+
+        let pid = Arc::new(AtomicI32::new(77));
+        let ops = Arc::new(Mutex::new(RecordedOps::default()));
+        let worker = TypeWorker::spawn_with_backend_and_resolver(
+            FakeBackend {
+                pid: Arc::clone(&pid),
+                switch_after_chars: None,
+                switch_after_backspaces: None,
+                ops: Arc::clone(&ops),
+            },
+            fake_dvorak_keycode,
+        );
+        worker.set_paste_fallback_chars(5);
+        let app = Some(ActiveApp {
+            pid: 77,
+            bundle_id: Some("com.apple.Notes".into()),
+        });
+        worker.enqueue_diff_traced(21, 0, "paste this text".into(), app, true, None);
+        worker.shutdown();
+
+        let ops = ops.lock().unwrap();
+        assert_eq!(ops.paste_keycodes, vec![47]);
     }
 }

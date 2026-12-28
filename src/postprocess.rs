@@ -275,7 +275,13 @@ impl PostProcessor {
                 }
 
                 match action {
-                    RuleAction::Filler if opts.remove_fillers => {
+                    RuleAction::Filler
+                        if opts.remove_fillers
+                            && !should_keep_filler(
+                                &text[start..end],
+                                opts.language_code.as_deref(),
+                            ) =>
+                    {
                         if self.scratch.is_empty()
                             && !preserve_exact_casing
                             && text[start..end]
@@ -441,6 +447,14 @@ fn is_word_boundary_ok(text: &str, start: usize, end: usize, is_filler: bool) ->
         .next()
         .is_some_and(|ch| is_adjacent_word_char(ch, is_filler));
     !next_blocked
+}
+
+fn should_keep_filler(token: &str, language_code: Option<&str>) -> bool {
+    token.eq_ignore_ascii_case("um")
+        && language_code.is_some_and(|code| {
+            let primary = code.split(['-', '_']).next().unwrap_or("");
+            primary.eq_ignore_ascii_case("de") || primary.eq_ignore_ascii_case("pt")
+        })
 }
 
 fn is_adjacent_word_char(ch: char, is_filler: bool) -> bool {
@@ -628,6 +642,31 @@ mod tests {
             "umbrella humming uh-oh datum"
         );
         assert_eq!(proc.process("um", &opts), "");
+    }
+
+    #[test]
+    fn um_is_preserved_for_german_and_portuguese() {
+        let mut proc = PostProcessor::default();
+        for lang in ["de", "pt", "de-AT", "pt-BR", "DE"] {
+            let opts = PostProcessOptions {
+                remove_fillers: true,
+                language_code: Some(lang.into()),
+                ..Default::default()
+            };
+            assert_eq!(proc.process("Um, uh, erm, hmm.", &opts), "Um.");
+            assert_eq!(
+                proc.process("Ich bitte um uh Hilfe.", &opts),
+                "Ich bitte um Hilfe."
+            );
+            assert_eq!(proc.process("um um", &opts), "um um");
+        }
+
+        let en = PostProcessOptions {
+            remove_fillers: true,
+            language_code: Some("en".into()),
+            ..Default::default()
+        };
+        assert_eq!(proc.process("Um, hello.", &en), "Hello.");
     }
 
     #[test]
