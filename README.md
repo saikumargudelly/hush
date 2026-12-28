@@ -1,0 +1,85 @@
+# Hush
+
+Offline native macOS menu-bar dictation powered by Rust and [`tinyasr`](https://crates.io/crates/tinyasr). No cloud API, no bundled models, no Electron.
+
+Hold **Right Option (`⌥`)** to dictate, release to transcribe and type into the focused app. Double-tap **Right Option** for hands-free dictation with Silero VAD silence auto-stop. Press **Esc** to cancel.
+
+## Key Features
+
+- **Two-pass `tinyasr 0.1.0` pipeline**: Streams at `beam = 2` (`LIVE_BEAM = 2`) during speech for activity tracking and fallback, then runs a full-context `beam = 4` (`FINAL_BEAM = 4`) pass on stop with performance-core thread clamping (`hw.perflevel0.physicalcpu` clamped to `1..=4`).
+- **Silero VAD end-of-turn**: Standalone `silero_vad.onnx` hysteresis tracker (`0.5` on / `0.35` off, 32 ms frames) arms after `320 ms` of speech and auto-stops hands-free dictation after `2.2 s` of silence, optionally pressing `Return`.
+- **94 languages on demand**: Downloads only selected `.tzf.gz` packs from `TelegramMessenger/TinyASR` (37 deduplicated archives) plus `silero_vad.onnx.gz`. Only one pack is kept loaded in RAM at a time.
+- **Tier 1 offline romanization**: Rule-based transliteration (`src/romanize.rs`) to Latin script for Indic/Brahmic (10 Unicode blocks including Telugu/Tenglish and Hindi/Hinglish), Cyrillic, Greek, Georgian, Armenian, Korean Hangul, Japanese Kana, and Ethiopic/Amharic. Togglable from the menu bar.
+- **Safe text injection & typing speeds**: Final-only typing via `CGEvent` Unicode events with live-adjustable `Fast` / `Natural` / `Slow` adaptive presets, `+6 ms`/char pacing for Electron/browser apps, transient `NSPasteboard` + `Cmd+V` fallback at `>= 120` chars (restored after `200 ms`), and mid-utterance focus-loss abort that copies the full transcript to the clipboard.
+- **Smart leading space & spoken commands**: Inserts a leading space when dictating after non-whitespace text (except after `( [ { " '` and in terminals/IDEs). Supports `new line` (`\n`) and `new paragraph` (`\n\n`), emitted as `Shift+Return` in chat apps.
+- **Personal dictionary & cleanup**: Precompiled `AhoCorasick` filler/stutter removal, inline punctuation spacing, `[replacements]`, and `RegexSet`-gated `[[regex]]` rules in `dictionary.toml`. Strips trailing periods from single-sentence messages in chat apps.
+- **Zero-idle-cost menu-bar shell**: `LSUIElement` app with a `38×22 pt` caret-tracked waveform pill. The CoreAudio stream is opened only while recording; the 60 fps `NSTimer` is invalidated immediately when idle.
+- **Launch at Login**: Menu toggle that atomically writes `~/Library/LaunchAgents/com.saikumargudelly.hush.plist`.
+
+## Resource Footprint & Benchmarks
+
+Measured on macOS 27.3.1 (Apple M2, 4 P-cores), release profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`), with one language pack loaded:
+
+| Metric | Value | Source |
+| :--- | :--- | :--- |
+| App bundle size (`dist/Hush.app`) | `~4.6–5.8 MB` (`5.8 MB` / `6,038,512 B` binary on disk) | `du -sh dist/Hush.app` |
+| Idle CPU usage | `0.0%` | `ps -o %cpu -p <pid>` (live) |
+| Cold idle `phys_footprint` (`MallocLargeCache=0`) | `~70.6 MB` (`68 MB` live / `69 MB` peak, `63.0 MiB` RSS) | Controlled probe / `footprint <pid>` |
+| Memory leaks (controlled probe) | `0` | `leaks` |
+| Unit tests | `37 passed` (`0.01 s`, no hardware or models needed) | `cargo test` |
+
+## Install & Build
+
+Requirements: macOS 13.0+ on Apple Silicon, Rust (edition `2024`), Xcode Command Line Tools.
+
+```bash
+./scripts/bundle.sh
+mv dist/Hush.app /Applications/Hush.app
+open /Applications/Hush.app
+```
+
+Move `Hush.app` into `/Applications/` **before** enabling **Launch at Login**, because the generated LaunchAgent plist records the exact path returned by `std::env::current_exe()`.
+
+On first launch with no models installed, the language picker opens automatically. You can also manage packs or test transcription from the CLI:
+
+```bash
+./dist/Hush.app/Contents/MacOS/hush --list-langs
+./dist/Hush.app/Contents/MacOS/hush --download en
+./dist/Hush.app/Contents/MacOS/hush --cli-transcribe en 5
+```
+
+### Launching the Binary Directly
+
+- **`MallocLargeCache=0`**: `Info.plist` sets `LSEnvironment.MallocLargeCache = "0"`, which macOS applies automatically when launched via LaunchServices (`open /Applications/Hush.app` or Finder). When invoking `Contents/MacOS/hush` directly from a shell, prefix the command so large transient decoder allocations are returned to the OS:
+  ```bash
+  MallocLargeCache=0 ./dist/Hush.app/Contents/MacOS/hush
+  ```
+- **Diagnostic output (`stderr`)**: Per-utterance stage traces (`[hush #<id> ...]`) and timing summaries (`[hush-timing] ...`) are currently emitted to `stderr` unconditionally—there is no `HUSH_DIAG=1` env var gate wired in `src/` yet. Redirect `stderr` if you want to capture logs (see [docs/OPERATIONS.md](docs/OPERATIONS.md)).
+
+## Permissions & Code Signing
+
+Hush requires two macOS permissions:
+
+- **Microphone**: Captures audio locally only while actively dictating (orange indicator turns off immediately on stop).
+- **Accessibility**: Registers the global Right Option / Escape `CGEventTap`, reads caret bounds / text before the caret for smart spacing, and posts synthetic `CGEvent` keystrokes and `Cmd+V`.
+
+By default, `./scripts/bundle.sh` checks `HUSH_SIGN_IDENTITY`, then looks for a local self-signed certificate named `"Hush Dev"`, and otherwise falls back to ad-hoc signing (`-`). Ad-hoc rebuilds change the binary CDHash and trigger fresh Accessibility/Microphone prompts. Creating a local `"Hush Dev"` code-signing certificate in Keychain Access avoids TCC re-prompts across rebuilds.
+
+## Configuration
+
+User files live under `~/Library/Application Support/Hush/`:
+
+- **`config.toml`** — App preferences (`active_language`, `installed_packs`, `auto_enter_on_silence`, `remove_fillers`, `romanize_output`, `typing_speed`, `paste_fallback_chars`). Legacy key `romanize_telugu` is accepted as an alias for `romanize_output`.
+- **`dictionary.toml`** — Compiled once at startup (restart Hush after editing). Supports `fillers`, `[replacements]`, and `[[regex]]` entries. Open it via **Open Dictionary…** in the menu bar.
+- **`models/`** — Downloaded `.tzf` language packs and `silero_vad.onnx`.
+
+See [docs/DATA_MODEL.md](docs/DATA_MODEL.md) for full schemas and defaults.
+
+## Documentation
+
+- [docs/PRD.md](docs/PRD.md) — Problem statement, goals, non-goals, user flows, and budgets
+- [docs/FDD.md](docs/FDD.md) — Functional specification for every user-facing feature
+- [docs/TDD.md](docs/TDD.md) — Module architecture, threading, `tinyasr` integration, macOS APIs, and memory strategy
+- [docs/DATA_MODEL.md](docs/DATA_MODEL.md) — TOML schemas, LaunchAgent plist, model manifest, and state diagram
+- [docs/OPERATIONS.md](docs/OPERATIONS.md) — Logging, `footprint`/`vmmap`/`leaks` profiling, TCC resets, and `MallocLargeCache=0` behavior
+- [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [LICENSE](LICENSE) (GPL-3.0-or-later)

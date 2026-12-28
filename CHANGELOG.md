@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to Hush are documented in this file.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-28
+
+### Added
+- Native macOS menu-bar dictation app (`com.saikumargudelly.hush`, `LSUIElement = true`) built in Rust with `objc2`/`AppKit`, `CoreGraphics`, `ApplicationServices` Accessibility, `cpal`, and `tinyasr 0.1.0` (macOS 13.0+, Apple Silicon).
+- Global hotkey state machine (`CGEventTap` on Right Option `0x3D` + Escape `0x35`): hold for push-to-talk, double-tap for hands-free, Escape to cancel, chord cancellation for normal Option shortcuts, and auto-re-enable on tap timeout.
+- Non-activating floating waveform pill (`38×22 pt`) anchored near the focused text caret (falling back to the focused element edge or bottom center of the active screen), driven by a 60 fps `NSTimer` that is invalidated whenever idle.
+- Two-pass `tinyasr` pipeline: live streaming pass at `LIVE_BEAM = 2` (for low-latency activity tracking and fallback) followed by a full-context `FINAL_BEAM = 4` pass on session stop, with performance-core thread clamping (`hw.perflevel0.physicalcpu` in `1..=4`).
+- Standalone Silero VAD (`silero_vad.onnx`) hysteresis detector (`vad_on = 0.5`, `vad_off = 0.35`, 512-sample / 32 ms chunks) with `320 ms` minimum speech arming and `2.2 s` silence auto-stop (optional auto-`Return`).
+- Final-only text injection via dedicated `TypeWorker` thread (`CGEvent` Unicode typing + transient `NSPasteboard` `Cmd+V` fallback with `org.nspasteboard.TransientType` and `200 ms` restore), live-adjustable `Fast` / `Natural` / `Slow` adaptive typing presets, Electron/browser pacing (`+6 ms`/char), and mid-utterance focus-loss abort with clipboard fallback.
+- Smart leading space detection via `AXSelectedTextRange` and `AXValue` (skipped in terminals and IDEs).
+- Single-pass `AhoCorasick` post-processor with filler/stutter removal, inline punctuation spacing cleanup, personal `dictionary.toml` `[replacements]` and `RegexSet`-gated `[[regex]]` rules, chat-app single-sentence trailing period stripping, and spoken newline commands (`new line` → `\n`, `new paragraph` → `\n\n`, rendered as `Shift+Return` in chat apps).
+- Offline rule-based Tier 1 transliteration (`src/romanize.rs`) for Indic/Brahmic (10 Unicode blocks including Telugu and Hindi), Cyrillic (with `uk`/`be`/`bg` rules), Greek, Georgian, Armenian, Korean Hangul, Japanese Hiragana/Katakana, and Ethiopic/Amharic scripts, togglable from the menu bar.
+- On-demand Hugging Face language pack manager covering 94 language/dialect/script entries across 37 deduplicated `.tzf.gz` archives plus `silero_vad.onnx.gz` (`--list-langs`, `--download`, `--cli-transcribe` CLI modes included).
+- Launch at Login toggle writing `~/Library/LaunchAgents/com.saikumargudelly.hush.plist` atomically.
+- Memory optimizations: read-only `mmap` during model load, `malloc_zone_pressure_relief(NULL, 0)` after pack load/unload and utterance teardown, and `LSEnvironment.MallocLargeCache = "0"` in `Info.plist`.

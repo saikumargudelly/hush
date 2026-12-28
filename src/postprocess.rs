@@ -1,0 +1,870 @@
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use aho_corasick::{AhoCorasick, Input, MatchKind};
+use regex::{Regex, RegexSet};
+use serde::Deserialize;
+
+use crate::models_manifest::app_support_dir;
+use crate::romanize::{has_romanizable_chars, romanize_text};
+
+const STARTER_DICTIONARY: &str = r#"# Hush Personal Dictionary, Fillers & Regex Rules
+# Compiled once at startup. Restart Hush after saving edits.
+#
+# fillers = ["um", "uh", "erm", "hmm"]
+#
+# [replacements]
+# "typewarker" = "TypeWorker"
+# "TNSRSR" = "tinyasr"
+# "makeois" = "macOS"
+# "get up" = "GitHub"
+# "sha" = "SHA-256"
+#
+# [[regex]]
+# pattern = '\b(\d+)\.O\.O\b'
+# replace = "$1.0.0"
+#
+# [[regex]]
+# pattern = '\b([1-9]|1[0-2])([0-5]\d)\s*(AM|PM|am|pm)\b'
+# replace = "$1:$2 $3"
+"#;
+
+const DEFAULT_FILLERS: &[&str] = &["um", "uh", "erm", "hmm"];
+const SPOKEN_COMMANDS: &[(&str, &str)] = &[("new paragraph", "\n\n"), ("new line", "\n")];
+
+const CHAT_BUNDLE_IDS: &[&str] = &[
+    "com.tinyspeck.slackmacgap",
+    "com.apple.mobilesms",
+    "net.whatsapp.whatsapp",
+    "desktop.whatsapp",
+    "com.hnc.discord",
+    "ru.keepcoder.telegram",
+    "org.telegram.desktop",
+];
+
+const IDE_OR_TERMINAL_BUNDLE_IDS: &[&str] = &[
+    "com.apple.terminal",
+    "com.googlecode.iterm2",
+    "dev.warp.warp-stable",
+    "com.mitchellh.ghostty",
+    "net.kovidgoyal.kitty",
+    "org.alacritty",
+    "io.alacritty",
+    "com.github.wez.wezterm",
+    "co.zeit.hyper",
+    "dev.tabby",
+    "com.microsoft.vscode",
+    "com.microsoft.vscodeinsiders",
+    "com.vscodium",
+    "com.todesktop.230313mzl4w4u92",
+    "com.exafunction.windsurf",
+    "dev.zed.zed",
+    "dev.zed.zed-preview",
+    "com.apple.dt.xcode",
+    "com.sublimetext.4",
+    "com.sublimetext.3",
+    "com.panic.nova",
+    "com.google.antigravity",
+];
+
+#[derive(Debug, Deserialize)]
+struct RawConfig {
+    #[serde(default = "default_fillers")]
+    fillers: Vec<String>,
+    #[serde(default)]
+    replacements: BTreeMap<String, String>,
+    #[serde(default)]
+    regex: Vec<RawRegexRule>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRegexRule {
+    pattern: String,
+    replace: String,
+}
+
+fn default_fillers() -> Vec<String> {
+    DEFAULT_FILLERS.iter().map(|s| (*s).to_string()).collect()
+}
+
+enum RuleAction {
+    Replacement(String),
+    Filler,
+    Command(&'static str),
+}
+
+struct RegexRule {
+    regex: Regex,
+    replace: String,
+}
+
+/// Precompiled single-pass text post-processor:
+/// - Pass 1: one `AhoCorasick` (`ascii_case_insensitive`, `LeftmostLongest`) scan handling
+///   `[replacements]`, `fillers`, and spoken commands while collapsing spaces and fixing
+///   punctuation spacing inline inside a reusable `scratch` buffer.
+/// - Pass 2: `RegexSet` fast gate running only matching `[[regex]]` rules.
+pub struct PostProcessor {
+    matcher: Option<AhoCorasick>,
+    actions: Vec<RuleAction>,
+    regex_set: RegexSet,
+    regex_rules: Vec<RegexRule>,
+    replacement_count: usize,
+    scratch: String,
+    romanize_scratch: String,
+}
+
+impl Default for PostProcessor {
+    fn default() -> Self {
+        Self::from_parts(&default_fillers(), BTreeMap::new(), Vec::new())
+            .expect("default PostProcessor rules must compile")
+    }
+}
+
+impl PostProcessor {
+    /// Load and compile `dictionary.toml` once at startup, falling back to defaults if missing or invalid.
+    pub fn load(path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref();
+        let Ok(text) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match Self::from_toml(&text) {
+            Ok(proc) => proc,
+            Err(err) => {
+                eprintln!("[hush-postproc] failed to load {}: {err}", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    pub fn from_toml(text: &str) -> Result<Self, String> {
+        let raw: RawConfig =
+            toml::from_str(text).map_err(|e| format!("parse dictionary.toml: {e}"))?;
+        Self::from_parts(&raw.fillers, raw.replacements, raw.regex)
+    }
+
+    fn from_parts(
+        fillers: &[String],
+        replacements: BTreeMap<String, String>,
+        regex_defs: Vec<RawRegexRule>,
+    ) -> Result<Self, String> {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut patterns: Vec<String> = Vec::new();
+        let mut actions: Vec<RuleAction> = Vec::new();
+        let mut replacement_count = 0usize;
+
+        for (raw_key, value) in replacements {
+            let key = raw_key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let lower = key.to_ascii_lowercase();
+            if seen.insert(lower) {
+                patterns.push(key.to_string());
+                actions.push(RuleAction::Replacement(value));
+                replacement_count += 1;
+            }
+        }
+
+        for raw_filler in fillers {
+            let filler = raw_filler.trim();
+            if filler.is_empty() {
+                continue;
+            }
+            let lower = filler.to_ascii_lowercase();
+            if seen.insert(lower) {
+                patterns.push(filler.to_string());
+                actions.push(RuleAction::Filler);
+            }
+        }
+
+        for &(phrase, replacement) in SPOKEN_COMMANDS {
+            if seen.insert(phrase.to_string()) {
+                patterns.push(phrase.to_string());
+                actions.push(RuleAction::Command(replacement));
+            }
+        }
+
+        let matcher = if patterns.is_empty() {
+            None
+        } else {
+            Some(
+                AhoCorasick::builder()
+                    .ascii_case_insensitive(true)
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .build(&patterns)
+                    .map_err(|e| format!("build AhoCorasick matcher: {e}"))?,
+            )
+        };
+
+        let mut regex_patterns = Vec::with_capacity(regex_defs.len());
+        let mut regex_rules = Vec::with_capacity(regex_defs.len());
+        for def in regex_defs {
+            let regex = Regex::new(&def.pattern)
+                .map_err(|e| format!("compile regex '{}': {e}", def.pattern))?;
+            regex_patterns.push(def.pattern);
+            regex_rules.push(RegexRule {
+                regex,
+                replace: def.replace,
+            });
+        }
+        let regex_set =
+            RegexSet::new(&regex_patterns).map_err(|e| format!("compile RegexSet: {e}"))?;
+
+        Ok(Self {
+            matcher,
+            actions,
+            regex_set,
+            regex_rules,
+            replacement_count,
+            scratch: String::with_capacity(256),
+            romanize_scratch: String::new(),
+        })
+    }
+
+    pub fn has_custom_rules(&self) -> bool {
+        self.replacement_count > 0 || !self.regex_rules.is_empty()
+    }
+
+    /// Process `text` through Pass 1 (`AhoCorasick` + inline space/punctuation cleanup),
+    /// optional Tier-1 romanization, and Pass 2 (`RegexSet`-gated structural rules).
+    pub fn process(&mut self, text: &str, opts: &PostProcessOptions) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        let preserve_exact_casing = is_terminal_or_ide(opts.bundle_id.as_deref());
+        self.scratch.clear();
+        let mut cap_next = false;
+        let mut after_filler = false;
+        let mut prev_word_range: Option<(usize, usize)> = None;
+
+        if let Some(ac) = &self.matcher {
+            let mut pos = 0usize;
+            while pos < text.len()
+                && let Some(mat) = ac.find(Input::new(text).span(pos..text.len()))
+            {
+                let start = mat.start();
+                let end = mat.end();
+                let action = &self.actions[mat.pattern().as_usize()];
+                let is_filler = matches!(action, RuleAction::Filler);
+                if !is_word_boundary_ok(text, start, end, is_filler) {
+                    // Advance by one scalar so a rejected partial-word match never masks a valid inner one.
+                    let next_pos = start + text[start..].chars().next().map_or(1, char::len_utf8);
+                    push_unmatched(
+                        &mut self.scratch,
+                        &text[pos..next_pos],
+                        opts.remove_fillers,
+                        &mut cap_next,
+                        &mut after_filler,
+                        &mut prev_word_range,
+                    );
+                    pos = next_pos;
+                    continue;
+                }
+
+                if start > pos {
+                    push_unmatched(
+                        &mut self.scratch,
+                        &text[pos..start],
+                        opts.remove_fillers,
+                        &mut cap_next,
+                        &mut after_filler,
+                        &mut prev_word_range,
+                    );
+                }
+
+                match action {
+                    RuleAction::Filler if opts.remove_fillers => {
+                        if self.scratch.is_empty()
+                            && !preserve_exact_casing
+                            && text[start..end]
+                                .chars()
+                                .next()
+                                .is_some_and(char::is_uppercase)
+                        {
+                            cap_next = true;
+                        }
+                        after_filler = true;
+                    }
+                    RuleAction::Filler => {
+                        push_unmatched(
+                            &mut self.scratch,
+                            &text[start..end],
+                            false,
+                            &mut cap_next,
+                            &mut after_filler,
+                            &mut prev_word_range,
+                        );
+                    }
+                    RuleAction::Command(repl) => {
+                        while self.scratch.ends_with([' ', '\t', ',', ';', ':']) {
+                            self.scratch.pop();
+                        }
+                        self.scratch.push_str(repl);
+                        cap_next = false;
+                        after_filler = false;
+                        prev_word_range = None;
+                        pos = skip_command_trailing(text, end);
+                        continue;
+                    }
+                    RuleAction::Replacement(repl) => {
+                        let source = &text[start..end];
+                        let should_cap = !preserve_exact_casing
+                            && ((cap_next && is_plain_lowercase(repl))
+                                || should_capitalize_replacement(source, repl));
+                        cap_next = false;
+                        after_filler = false;
+                        if should_cap {
+                            push_capitalized(&mut self.scratch, repl);
+                        } else {
+                            self.scratch.push_str(repl);
+                        }
+                        prev_word_range = None;
+                    }
+                }
+                pos = end;
+            }
+            if pos < text.len() {
+                push_unmatched(
+                    &mut self.scratch,
+                    &text[pos..],
+                    opts.remove_fillers,
+                    &mut cap_next,
+                    &mut after_filler,
+                    &mut prev_word_range,
+                );
+            }
+        } else {
+            push_unmatched(
+                &mut self.scratch,
+                text,
+                opts.remove_fillers,
+                &mut cap_next,
+                &mut after_filler,
+                &mut prev_word_range,
+            );
+        }
+
+        while self.scratch.ends_with(' ') {
+            self.scratch.pop();
+        }
+
+        let after_pass1 = if opts.romanize_output && has_romanizable_chars(&self.scratch) {
+            self.romanize_scratch = romanize_text(&self.scratch, opts.language_code.as_deref());
+            &self.romanize_scratch
+        } else {
+            &self.scratch
+        };
+
+        if self.regex_set.is_empty() {
+            return after_pass1.to_string();
+        }
+        let matches = self.regex_set.matches(after_pass1);
+        if !matches.matched_any() {
+            return after_pass1.to_string();
+        }
+        let mut current = Cow::Borrowed(after_pass1);
+        for idx in matches.iter() {
+            let rule = &self.regex_rules[idx];
+            if let Cow::Owned(replaced) = rule.regex.replace_all(&current, rule.replace.as_str()) {
+                current = Cow::Owned(replaced);
+            }
+        }
+        current.into_owned()
+    }
+}
+
+/// `~/Library/Application Support/Hush/dictionary.toml`
+pub fn dictionary_path() -> PathBuf {
+    app_support_dir().join("dictionary.toml")
+}
+
+/// Create a commented starter `dictionary.toml` if it does not already exist.
+pub fn ensure_dictionary_file() -> PathBuf {
+    let path = dictionary_path();
+    ensure_dictionary_file_at(&path);
+    path
+}
+
+fn ensure_dictionary_file_at(path: &Path) {
+    if path.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, STARTER_DICTIONARY);
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PostProcessOptions {
+    pub remove_fillers: bool,
+    pub romanize_output: bool,
+    pub language_code: Option<String>,
+    pub bundle_id: Option<String>,
+}
+
+pub fn is_chat_app(bundle_id: Option<&str>) -> bool {
+    bundle_id.is_some_and(|id| {
+        let lower = id.to_ascii_lowercase();
+        CHAT_BUNDLE_IDS.contains(&lower.as_str())
+    })
+}
+
+pub fn is_terminal_or_ide(bundle_id: Option<&str>) -> bool {
+    bundle_id.is_some_and(|id| {
+        let lower = id.to_ascii_lowercase();
+        IDE_OR_TERMINAL_BUNDLE_IDS.contains(&lower.as_str()) || lower.starts_with("com.jetbrains.")
+    })
+}
+
+/// Apply final whole-dictation formatting (strip trailing period on single-sentence chat messages).
+pub fn finalize_transcript(full_text: &str, opts: &PostProcessOptions) -> String {
+    if is_chat_app(opts.bundle_id.as_deref()) {
+        strip_single_sentence_period(full_text)
+    } else {
+        full_text.to_string()
+    }
+}
+
+fn is_word_boundary_ok(text: &str, start: usize, end: usize, is_filler: bool) -> bool {
+    let prev_blocked = text[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| is_adjacent_word_char(ch, is_filler));
+    if prev_blocked {
+        return false;
+    }
+    let next_blocked = text[end..]
+        .chars()
+        .next()
+        .is_some_and(|ch| is_adjacent_word_char(ch, is_filler));
+    !next_blocked
+}
+
+fn is_adjacent_word_char(ch: char, is_filler: bool) -> bool {
+    if is_filler && matches!(ch, '-' | '\'') {
+        return true;
+    }
+    if ch.is_ascii() {
+        ch.is_ascii_alphanumeric() || ch == '_'
+    } else {
+        ch.is_alphanumeric()
+    }
+}
+
+fn is_token_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '-')
+}
+
+fn is_space_trimmed_punct(ch: char) -> bool {
+    matches!(ch, ',' | '.' | '?' | '!' | ';' | ':')
+}
+
+fn skip_command_trailing(text: &str, mut pos: usize) -> usize {
+    while let Some(ch) = text[pos..].chars().next() {
+        if matches!(ch, ' ' | '\t' | ',' | ';' | ':' | '.' | '!' | '?') {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn push_unmatched(
+    out: &mut String,
+    slice: &str,
+    remove_stutters: bool,
+    cap_next: &mut bool,
+    after_filler: &mut bool,
+    prev_word_range: &mut Option<(usize, usize)>,
+) {
+    let mut i = 0usize;
+    while i < slice.len() {
+        let ch = slice[i..].chars().next().unwrap();
+        if is_token_word_char(ch) {
+            let start = i;
+            i += ch.len_utf8();
+            while i < slice.len() {
+                let nc = slice[i..].chars().next().unwrap();
+                if is_token_word_char(nc) {
+                    i += nc.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = &slice[start..i];
+            let is_stutter = remove_stutters
+                && (out.is_empty() || out.ends_with(' '))
+                && prev_word_range.is_some_and(|(ps, pe)| eq_case_insensitive(&out[ps..pe], word));
+            if is_stutter {
+                *after_filler = false;
+                continue;
+            }
+            let out_start = out.len();
+            if *cap_next {
+                *cap_next = false;
+                push_capitalized(out, word);
+            } else {
+                out.push_str(word);
+            }
+            *prev_word_range = Some((out_start, out.len()));
+            *after_filler = false;
+            continue;
+        }
+
+        i += ch.len_utf8();
+        if ch == ' ' {
+            if !out.is_empty() && !out.ends_with(' ') && !out.ends_with('\n') {
+                out.push(' ');
+            }
+        } else if is_space_trimmed_punct(ch) {
+            if out.is_empty() && *after_filler && matches!(ch, ',' | ';' | ':') {
+                continue;
+            }
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            if *after_filler {
+                if matches!(ch, '.' | '!' | '?') {
+                    while out.ends_with([',', ';', ':']) {
+                        out.pop();
+                    }
+                } else if out.ends_with([',', ';', ':']) {
+                    *after_filler = false;
+                    continue;
+                }
+            }
+            *after_filler = false;
+            out.push(ch);
+            if matches!(ch, '.' | '!' | '?') {
+                *prev_word_range = None;
+            }
+        } else {
+            if ch == '\n' {
+                *prev_word_range = None;
+                *cap_next = false;
+            } else {
+                *cap_next = false;
+            }
+            *after_filler = false;
+            out.push(ch);
+        }
+    }
+}
+
+fn eq_case_insensitive(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
+}
+
+fn push_capitalized(out: &mut String, s: &str) {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return;
+    };
+    for c in first.to_uppercase() {
+        out.push(c);
+    }
+    out.push_str(chars.as_str());
+}
+
+fn is_plain_lowercase(replacement: &str) -> bool {
+    replacement.chars().next().is_some_and(char::is_lowercase)
+        && !replacement
+            .chars()
+            .any(|c| c.is_uppercase() || matches!(c, '@' | '/' | '_' | ':' | '.'))
+}
+
+fn should_capitalize_replacement(source: &str, replacement: &str) -> bool {
+    source.chars().next().is_some_and(char::is_uppercase) && is_plain_lowercase(replacement)
+}
+
+/// Strip a single trailing `.` on single-sentence dictations (leaving `...`, `!`, `?`, and multi-sentence text intact).
+pub fn strip_single_sentence_period(text: &str) -> String {
+    let trimmed = text.trim_end();
+    let Some(body) = trimmed.strip_suffix('.') else {
+        return text.to_string();
+    };
+    if body.is_empty() || body.ends_with('.') {
+        return text.to_string();
+    }
+    let has_prior_sentence = body.contains(". ") || body.contains("! ") || body.contains("? ");
+    if has_prior_sentence {
+        text.to_string()
+    } else {
+        body.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filler_and_stutter_removal_collapses_spaces_and_preserves_substrings() {
+        let mut proc = PostProcessor::default();
+        let opts = PostProcessOptions {
+            remove_fillers: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            proc.process("So um I think uh   the the answer is hmm yes.", &opts),
+            "So I think the answer is yes."
+        );
+        assert_eq!(proc.process("Um, hello world.", &opts), "Hello world.");
+        assert_eq!(proc.process("I I I went home.", &opts), "I went home.");
+        assert_eq!(proc.process("Wait, erm.", &opts), "Wait.");
+        assert_eq!(proc.process("Wait, um, world.", &opts), "Wait, world.");
+        assert_eq!(
+            proc.process("umbrella humming uh-oh datum", &opts),
+            "umbrella humming uh-oh datum"
+        );
+        assert_eq!(proc.process("um", &opts), "");
+    }
+
+    #[test]
+    fn punctuation_spacing_cleanup_runs_inline() {
+        let mut proc = PostProcessor::default();
+        let opts = PostProcessOptions {
+            remove_fillers: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            proc.process("hello ,  world   ; test :  ok ?  yes !  done .", &opts),
+            "hello, world; test: ok? yes! done."
+        );
+        assert_eq!(proc.process("a   um   ,   b  .", &opts), "a, b.");
+    }
+
+    #[test]
+    fn dictionary_case_insensitive_and_leftmost_longest_and_ide_casing() {
+        let mut proc = PostProcessor::from_toml(
+            r#"
+            fillers = ["um", "uh", "er", "ah"]
+
+            [replacements]
+            "typewarker" = "TypeWorker"
+            "TNSRSR" = "tinyasr"
+            "makeois" = "macOS"
+            "get up" = "GitHub"
+            "get up actions" = "GitHub Actions"
+            "sha" = "SHA-256"
+            "my email" = "alex@example.com"
+            "my work email" = "alex@company.com"
+            "email" = "my email"
+            "git" = "git"
+            "bar" = "qux"
+            "foo bar" = "baz"
+            "#,
+        )
+        .unwrap();
+
+        let notes = PostProcessOptions {
+            remove_fillers: true,
+            bundle_id: Some("com.apple.Notes".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            proc.process(
+                "ah typewarker uses tnsrsr on makeois with get up and get up actions and sha.",
+                &notes
+            ),
+            "TypeWorker uses tinyasr on macOS with GitHub and GitHub Actions and SHA-256."
+        );
+        // Leftmost-longest prefers "my work email" over "my email" / "email", and single-pass prevents recursion.
+        assert_eq!(
+            proc.process("Send to my work email, my email, and email.", &notes),
+            "Send to alex@company.com, alex@example.com, and my email."
+        );
+        // Rejected partial-word match ("afoo bar") must not mask inner valid word ("bar").
+        assert_eq!(proc.process("afoo bar", &notes), "afoo qux");
+        // Plain lowercase replacement capitalizes at sentence start in non-IDE apps.
+        assert_eq!(proc.process("Git status", &notes), "Git status");
+
+        // Terminals/IDEs preserve exact dictionary casing even after a stripped leading filler.
+        let vscode = PostProcessOptions {
+            remove_fillers: true,
+            bundle_id: Some("com.microsoft.VSCode".into()),
+            ..Default::default()
+        };
+        assert_eq!(proc.process("Um, git status", &vscode), "git status");
+    }
+
+    #[test]
+    fn regex_set_applies_version_and_time_rules_only_when_matched() {
+        let mut proc = PostProcessor::from_toml(
+            r#"
+            fillers = ["um", "uh", "er", "ah"]
+
+            [replacements]
+            "get up" = "GitHub"
+
+            [[regex]]
+            pattern = '\b(\d+)\.O\.O\b'
+            replace = "$1.0.0"
+
+            [[regex]]
+            pattern = '\b([1-9]|1[0-2])([0-5]\d)\s*(AM|PM|am|pm)\b'
+            replace = "$1:$2 $3"
+            "#,
+        )
+        .unwrap();
+        let opts = PostProcessOptions {
+            remove_fillers: true,
+            ..Default::default()
+        };
+
+        // Version and time rules fire when RegexSet matches.
+        assert_eq!(
+            proc.process("Released uh 2.O.O on get up at 930 AM.", &opts),
+            "Released 2.0.0 on GitHub at 9:30 AM."
+        );
+        assert_eq!(
+            proc.process("Standup at 1245pm.", &opts),
+            "Standup at 12:45 pm."
+        );
+        // Unmatched text bypasses all regex replacements cleanly.
+        assert_eq!(
+            proc.process("Plain sentence with no version or time.", &opts),
+            "Plain sentence with no version or time."
+        );
+    }
+
+    #[test]
+    fn chat_apps_strip_only_single_sentence_trailing_period() {
+        let slack = PostProcessOptions {
+            remove_fillers: true,
+            bundle_id: Some("com.tinyspeck.slackmacgap".into()),
+            ..Default::default()
+        };
+        let messages = PostProcessOptions {
+            remove_fillers: true,
+            bundle_id: Some("com.apple.MobileSMS".into()),
+            ..Default::default()
+        };
+        let mail = PostProcessOptions {
+            remove_fillers: true,
+            bundle_id: Some("com.apple.mail".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(finalize_transcript("Sounds good.", &slack), "Sounds good");
+        assert_eq!(
+            finalize_transcript("See example.com.", &messages),
+            "See example.com"
+        );
+        assert_eq!(
+            finalize_transcript("First sentence. Second sentence.", &slack),
+            "First sentence. Second sentence."
+        );
+        assert_eq!(finalize_transcript("Wait...", &slack), "Wait...");
+        assert_eq!(finalize_transcript("Ready?", &slack), "Ready?");
+        assert_eq!(finalize_transcript("Sounds good.", &mail), "Sounds good.");
+    }
+
+    #[test]
+    fn spoken_newline_commands_replace_after_fillers_and_strip_adjacent_punct() {
+        let mut proc = PostProcessor::default();
+        let opts = PostProcessOptions {
+            remove_fillers: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            proc.process("hello. new line world", &opts),
+            "hello.\nworld"
+        );
+        assert_eq!(
+            proc.process("hello, new line, world", &opts),
+            "hello\nworld"
+        );
+        assert_eq!(
+            proc.process("hello. New line. World", &opts),
+            "hello.\nWorld"
+        );
+        assert_eq!(
+            proc.process("hello. New paragraph. World", &opts),
+            "hello.\n\nWorld"
+        );
+        assert_eq!(
+            proc.process("first para new paragraph second para", &opts),
+            "first para\n\nsecond para"
+        );
+        assert_eq!(
+            proc.process("hello! new line world", &opts),
+            "hello!\nworld"
+        );
+        assert_eq!(proc.process("Um, new line world", &opts), "\nworld");
+        assert_eq!(
+            proc.process("hello, um new line world", &opts),
+            "hello\nworld"
+        );
+        assert_eq!(proc.process("new line", &opts), "\n");
+        assert_eq!(proc.process("new paragraph.", &opts), "\n\n");
+        assert_eq!(
+            proc.process("renew line new lines new paragraphs", &opts),
+            "renew line new lines new paragraphs"
+        );
+        assert_eq!(
+            proc.process("hello new line new line world", &opts),
+            "hello\n\nworld"
+        );
+
+        let no_fillers = PostProcessOptions {
+            remove_fillers: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            proc.process("hello. new line world", &no_fillers),
+            "hello.\nworld"
+        );
+    }
+
+    #[test]
+    fn romanize_output_runs_after_pass1_and_respects_toggle() {
+        let mut proc = PostProcessor::default();
+        let on = PostProcessOptions {
+            remove_fillers: true,
+            romanize_output: true,
+            language_code: Some("te".into()),
+            bundle_id: None,
+        };
+        assert_eq!(
+            proc.process("నమస్కారం. new line ఎలా ఉన్నారు?", &on),
+            "namaskaaram.\nelaa unnaaru?"
+        );
+        let off = PostProcessOptions {
+            romanize_output: false,
+            ..on
+        };
+        assert_eq!(proc.process("నమస్కారం", &off), "నమస్కారం");
+    }
+
+    #[test]
+    fn starter_dictionary_is_valid_toml_and_created_once() {
+        let tmp = std::env::temp_dir().join(format!("hush-dict-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let path = tmp.join("dictionary.toml");
+        ensure_dictionary_file_at(&path);
+        let starter = fs::read_to_string(&path).unwrap();
+        assert!(
+            !PostProcessor::from_toml(&starter)
+                .unwrap()
+                .has_custom_rules()
+        );
+
+        fs::write(&path, "[replacements]\n\"foo\" = \"bar\"\n").unwrap();
+        ensure_dictionary_file_at(&path);
+        assert!(fs::read_to_string(&path).unwrap().contains("foo"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

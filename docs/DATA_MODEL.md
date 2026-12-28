@@ -1,0 +1,131 @@
+# Data Model & State Reference
+
+Hush uses no relational database. All persistent state consists of two TOML files, an optional LaunchAgent plist, and downloaded model files under `~/Library/Application Support/Hush/`.
+
+## 1. Filesystem Layout
+
+```text
+~/Library/Application Support/Hush/
+├── config.toml          # App preferences and installed pack index
+├── dictionary.toml      # Fillers, [replacements], and [[regex]] rules
+└── models/
+    ├── silero_vad.onnx  # Shared Silero VAD model (2,204,103 B decompressed)
+    └── <pack>.tzf       # One or more decompressed TinyASR language packs
+
+~/Library/LaunchAgents/
+└── com.saikumargudelly.hush.plist   # Created only when Launch at Login is enabled
+```
+
+## 2. `config.toml` Schema (`AppConfig`)
+
+Serialized by `src/models_manifest.rs` using `toml::to_string_pretty`. Missing files or parse errors fall back to `AppConfig::default()`.
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `active_language` | `Option<String>` | `None` | Active `LanguageEntry::code` (e.g. `"en"`, `"te"`, `"hi"`). |
+| `installed_packs` | `Vec<String>` | `[]` | Sorted list of installed `.tzf` filenames synced from `models/`. |
+| `auto_enter_on_silence` | `bool` | `true` | Press `Return` after hands-free Silero VAD auto-stop when text is non-empty. |
+| `remove_fillers` | `bool` | `true` | Remove fillers, stutters, and normalize sentence-start capitalization (outside terminals/IDEs). |
+| `romanize_output` | `bool` | `true` | Enable Tier 1 Latin transliteration. Accepts legacy TOML alias `romanize_telugu`. |
+| `typing_speed` | `"fast" \| "natural" \| "slow"` | `"slow"` | Adaptive typing preset: `fast` `(16, 10, 5)` ms, `natural` `(32, 18, 9)` ms, `slow` `(50, 30, 16)` ms. |
+| `paste_fallback_chars` | `usize` | `120` | Final-emission char threshold for transient `Cmd+V` paste fallback (`0` disables). |
+
+Example:
+
+```toml
+active_language = "en"
+installed_packs = ["en-ru-uk.tzf", "ta-te-kn-ml.tzf"]
+auto_enter_on_silence = true
+remove_fillers = true
+romanize_output = true
+typing_speed = "slow"
+paste_fallback_chars = 120
+```
+
+## 3. `dictionary.toml` Schema (`RawConfig`)
+
+Loaded and compiled once at startup by `PostProcessor::load()` (`src/postprocess.rs`). Clicking **Open Dictionary…** creates a commented starter template if the file does not exist.
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `fillers` | `Vec<String>` | `["um", "uh", "erm", "hmm"]` | Case-insensitive standalone filler tokens stripped when `remove_fillers = true`. |
+| `[replacements]` | `BTreeMap<String, String>` | `{}` | Case-insensitive `AhoCorasick` (`LeftmostLongest`) literal substitutions. |
+| `[[regex]]` | `Vec<{ pattern, replace }>` | `[]` | Post-Pass-1 regex replacements gated by a `RegexSet`, applied in declaration order. |
+
+Deduplication precedence during compilation: `[replacements]` are inserted first, then `fillers`, then built-in spoken commands (`"new paragraph"`, `"new line"`), keyed by ASCII-lowercased phrase.
+
+## 4. LaunchAgent Plist
+
+Path: `~/Library/LaunchAgents/com.saikumargudelly.hush.plist` (`LAUNCH_AGENT_LABEL = "com.saikumargudelly.hush"`). Written atomically via `*.plist.tmp` + rename in `src/hud.rs`.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.saikumargudelly.hush</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/Hush.app/Contents/MacOS/hush</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+```
+
+> **Note:** The generated plist does not include an `EnvironmentVariables` dictionary and invokes the Mach-O binary directly rather than `open -a Hush`, so `Info.plist`'s `LSEnvironment.MallocLargeCache = "0"` is not automatically injected on LaunchAgent login launches. See [OPERATIONS.md](OPERATIONS.md).
+
+## 5. Hugging Face Language Pack Manifest
+
+Base URL: `https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/`
+
+- Shared VAD: `silero_vad.onnx.gz` → `silero_vad.onnx` (`1,936,861 B` compressed / `2,204,103 B` decompressed).
+- Language catalog: `LANGUAGES` in `src/models_manifest.rs` contains **94** `LanguageEntry` records mapped to **37** unique `.tzf.gz` archives (`1,324,374,751 B` total compressed across all 37 packs; each pack is ~30.1–39.7 MB compressed).
+- Each `LanguageEntry` defines `code`, `name`, `native_name`, `pack_file` (`<name>.tzf.gz`), `local_file` (`<name>.tzf`), and `pack_bytes` (exact compressed byte count used for progress totals).
+- Multiple codes sharing one archive (e.g., `ta`, `te`, `kn`, `ml` → `ta-te-kn-ml.tzf.gz`, `38,749,394 B`) are deduplicated by `pack_file` before download.
+- `is_language_installed_in()` requires both `<local_file>` and `silero_vad.onnx` to exist.
+
+## 6. Runtime State Lifecycles
+
+```mermaid
+stateDiagram-v2
+    state "ActiveSession (hush-asr)" as AS {
+        [*] --> NoSession
+        NoSession --> Streaming: StartSession (LIVE_BEAM=2)
+        Streaming --> Streaming: PushPcmI16 (append pcm, note_activity)
+        Streaming --> Finalizing: FinishSession (FINAL_BEAM=4)
+        Streaming --> NoSession: CancelSession / LoadLanguage / Unload
+        Finalizing --> NoSession: emit Final + drop pcm + malloc_zone_pressure_relief
+    }
+
+    state "SilenceTracker (Silero VAD)" as ST {
+        [*] --> Unarmed
+        Unarmed --> InSpeech: prob > 0.5
+        InSpeech --> PauseBeforeArm: prob <= 0.35 (voiced < 5120)
+        PauseBeforeArm --> InSpeech: prob > 0.5
+        InSpeech --> Armed: voiced >= 5120 (320 ms) or note_activity()
+        Armed --> CountingSilence: prob <= 0.35
+        CountingSilence --> Armed: prob > 0.5 or note_activity() (reset silent=0)
+        CountingSilence --> Triggered: silent >= 35200 (2.2 s)
+        Triggered --> [*]
+    }
+
+    state "TypeWorker (hush-typer)" as TW {
+        [*] --> Idle
+        Idle --> CheckingFocus: TypeJob (Diff / Enter)
+        CheckingFocus --> Aborted: frontmost_pid != expected_pid
+        Aborted --> Idle: copy full transcript + emit FocusLost
+        CheckingFocus --> TypingCGEvent: key-by-key / Shift+Return
+        CheckingFocus --> PastingCmdV: is_final & chars >= threshold & !chat_newline
+        CheckingFocus --> PressingReturn: Enter (35 ms settle + pid recheck)
+        TypingCGEvent --> Idle: done / error
+        PastingCmdV --> Idle: spawn hush-pb-restore (200 ms)
+        PressingReturn --> Idle: posted
+    }
+```
+
+> **Note:** `SilenceTracker::Triggered` emits `AsrEvent::SilenceAutoStop`, which `AppState` only acts on when `self.hands_free == true`—it never auto-stops push-to-talk while Right Option is held.

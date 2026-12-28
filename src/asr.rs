@@ -1,0 +1,997 @@
+use std::fs;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+
+use std::time::Instant;
+
+use tinyasr::{
+    DEFAULT_BEAM, Event, Files, Models, Options, SAMPLE_RATE, Session, Transcription, Vad,
+    VadState, Word,
+};
+
+use crate::diag::UtteranceTrace;
+use crate::models_manifest::{VAD_LOCAL_FILE, find_language, is_language_installed_in, models_dir};
+use crate::postprocess::{PostProcessOptions, PostProcessor, dictionary_path, finalize_transcript};
+
+/// RMS energy threshold for trailing-silence trimming (~-40 dBFS).
+pub const SILENCE_RMS_THRESHOLD: f32 = 0.01;
+/// Audio window size for trailing-silence detection (40 ms at 16 kHz, matching tinyasr frames).
+pub const SILENCE_WINDOW_SAMPLES: usize = 640;
+/// Short tail cushion preserved after the last voiced window (120 ms) to avoid clipping soft releases.
+pub const TRAILING_PAD_SAMPLES: usize = 1920;
+
+/// Silero VAD hysteresis thresholds matching `tinyasr`'s defaults (`vad_on` / `vad_off`).
+pub const VAD_ON_THRESHOLD: f32 = 0.5;
+pub const VAD_OFF_THRESHOLD: f32 = 0.35;
+/// Silero VAD 16 kHz chunk size (32 ms; matches `tinyasr::vad::CHUNK`).
+pub const VAD_CHUNK_SAMPLES: usize = 512;
+/// Minimum voiced duration (samples at 16 kHz) before silence auto-stop arms (320 ms).
+pub const MIN_SPEECH_SAMPLES: usize = SAMPLE_RATE as usize * 320 / 1000;
+/// Trailing silence duration (samples at 16 kHz) that stops hands-free dictation and presses Enter (2.2 s).
+pub const AUTO_STOP_SILENCE_SAMPLES: usize = SAMPLE_RATE as usize * 2200 / 1000;
+/// Beam width for live sessions (2 is ~2x faster than 4 on Apple Silicon with virtually identical WER).
+const LIVE_BEAM: usize = 2;
+/// Beam width for the full-context second pass run once when the utterance stops.
+pub const FINAL_BEAM: usize = DEFAULT_BEAM;
+
+/// Sample-accurate Silero VAD silence detector used to auto-stop hands-free dictation and submit with Enter.
+#[derive(Debug, Default)]
+pub struct SilenceTracker {
+    pending: Vec<f32>,
+    in_speech: bool,
+    voiced_samples: usize,
+    silent_samples: usize,
+    triggered: bool,
+}
+
+impl SilenceTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reset silence accumulation whenever ASR actively emits new text (protects soft-spoken voices).
+    pub fn note_activity(&mut self) {
+        self.voiced_samples = self.voiced_samples.max(MIN_SPEECH_SAMPLES);
+        self.silent_samples = 0;
+    }
+
+    /// Feed a chunk of 16 kHz `f32` audio through `tinyasr`'s Silero VAD in 512-sample (32 ms)
+    /// frames; returns `true` once when post-speech silence reaches `AUTO_STOP_SILENCE_SAMPLES`.
+    pub fn observe(&mut self, samples: &[f32], vad: &Vad, state: &mut VadState) -> bool {
+        if self.triggered || samples.is_empty() {
+            return false;
+        }
+        self.pending.extend_from_slice(samples);
+        let mut offset = 0usize;
+        while self.pending.len() - offset >= VAD_CHUNK_SAMPLES {
+            let prob = vad.chunk(state, &self.pending[offset..offset + VAD_CHUNK_SAMPLES]);
+            offset += VAD_CHUNK_SAMPLES;
+            if self.observe_probability(VAD_CHUNK_SAMPLES, prob) {
+                self.pending.drain(..offset);
+                return true;
+            }
+        }
+        if offset > 0 {
+            self.pending.drain(..offset);
+        }
+        false
+    }
+
+    /// Advance the silence state machine from a Silero VAD speech probability using hysteresis.
+    pub fn observe_probability(&mut self, sample_count: usize, speech_prob: f32) -> bool {
+        let voiced =
+            speech_prob > VAD_ON_THRESHOLD || (self.in_speech && speech_prob > VAD_OFF_THRESHOLD);
+        self.in_speech = voiced;
+        self.observe_voiced(sample_count, voiced)
+    }
+
+    fn observe_voiced(&mut self, sample_count: usize, voiced: bool) -> bool {
+        if self.triggered || sample_count == 0 {
+            return false;
+        }
+        if voiced {
+            self.voiced_samples = self.voiced_samples.saturating_add(sample_count);
+            self.silent_samples = 0;
+            false
+        } else if self.voiced_samples >= MIN_SPEECH_SAMPLES {
+            self.silent_samples = self.silent_samples.saturating_add(sample_count);
+            if self.silent_samples >= AUTO_STOP_SILENCE_SAMPLES {
+                self.triggered = true;
+                return true;
+            }
+            false
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum AsrCommand {
+    /// Load (or switch to) the single active language pack and language code.
+    LoadLanguage { code: String },
+    /// Unload the currently loaded model pack from RAM.
+    Unload,
+    /// Begin a new live streaming dictation session.
+    StartSession {
+        session_id: u64,
+        postprocess: PostProcessOptions,
+        trace: UtteranceTrace,
+    },
+    /// Feed 16 kHz mono signed 16-bit PCM samples for the active session.
+    PushPcmI16 { session_id: u64, samples: Vec<i16> },
+    /// End the active session and emit any remaining finalized text.
+    FinishSession {
+        session_id: u64,
+        press_enter: bool,
+        reason: &'static str,
+    },
+    /// Abort the active session immediately without typing remaining text.
+    CancelSession { session_id: u64 },
+    /// Shut down the worker thread cleanly.
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub enum AsrEvent {
+    LanguageReady {
+        code: String,
+        pack_file: String,
+    },
+    LanguageError {
+        code: String,
+        message: String,
+    },
+    /// Incremental live typing diff (send `backspaces` then type `append`).
+    ApplyDiff {
+        session_id: u64,
+        backspaces: usize,
+        append: String,
+    },
+    /// Fired once when silence exceeds `AUTO_STOP_SILENCE_SAMPLES` after speech.
+    SilenceAutoStop {
+        session_id: u64,
+    },
+    Final {
+        session_id: u64,
+        /// Final diff backspaces to reconcile the open text on screen.
+        backspaces: usize,
+        /// Final diff text to append after backspaces.
+        append: String,
+        /// Full post-processed transcript for this dictation session.
+        full_text: String,
+        /// True when `FinishSession` came from silence auto-stop and should press Enter.
+        press_enter: bool,
+        /// True if any text was emitted during the session (so Enter never fires on empty speech).
+        had_text: bool,
+    },
+    Cancelled {
+        session_id: u64,
+        /// Uncommitted partial characters currently on screen to remove cleanly on Esc.
+        backspaces_to_clear: usize,
+    },
+}
+
+struct LoadedModel {
+    pack_file: &'static str,
+    models: Models,
+}
+
+struct ActiveSession {
+    id: u64,
+    lang: String,
+    session: Session<'static>,
+    vad_state: VadState,
+    silence: SilenceTracker,
+    postprocess: PostProcessOptions,
+    /// Full 16 kHz mono utterance retained until session stop for the `beam = 4` second pass.
+    utterance_pcm: Vec<f32>,
+    /// Raw committed text from the live session, retained only as fallback if pass 2 returns empty.
+    committed_raw: String,
+    /// Latest partial text seen from `tinyasr`, used only to refresh silence activity tracking.
+    last_partial_raw: String,
+    /// Timestamp when Silero VAD triggered end-of-turn (if stopped automatically).
+    vad_end: Option<Instant>,
+    /// Per-utterance diagnostic tracer.
+    trace: UtteranceTrace,
+}
+
+/// Handle to the dedicated ASR worker thread.
+///
+/// Only a single `.tzf` language pack is ever kept warm in RAM (~45–55 MB settled RSS).
+pub struct AsrWorker {
+    cmd_tx: Sender<AsrCommand>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl AsrWorker {
+    pub fn spawn(on_event: impl Fn(AsrEvent) + Send + 'static) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let join = thread::Builder::new()
+            .name("hush-asr".into())
+            .spawn(move || worker_loop(cmd_rx, on_event))
+            .expect("failed to spawn ASR worker thread");
+        Self {
+            cmd_tx,
+            join: Some(join),
+        }
+    }
+
+    pub fn send(&self, cmd: AsrCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn sender(&self) -> Sender<AsrCommand> {
+        self.cmd_tx.clone()
+    }
+
+    pub fn shutdown(mut self) {
+        let _ = self.cmd_tx.send(AsrCommand::Shutdown);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AsrWorker {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(AsrCommand::Shutdown);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
+    let dir = models_dir();
+    let mut postproc = PostProcessor::load(dictionary_path());
+    let mut loaded: Option<Box<LoadedModel>> = None;
+    let mut vad: Option<Vad> = None;
+    let mut active_lang: Option<String> = None;
+
+    // We never let `active_session` outlive the `loaded` box; whenever `loaded` is
+    // replaced or dropped, we always drop `active_session` first.
+    let mut active_session: Option<ActiveSession> = None;
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            AsrCommand::LoadLanguage { code } => {
+                // Cancel any active session before swapping language/model.
+                active_session = None;
+                let Some(entry) = find_language(&code) else {
+                    on_event(AsrEvent::LanguageError {
+                        code,
+                        message: "Unknown language code.".into(),
+                    });
+                    continue;
+                };
+                if !is_language_installed_in(&dir, entry.code) {
+                    on_event(AsrEvent::LanguageError {
+                        code: entry.code.to_string(),
+                        message: format!("Language pack {} is not installed.", entry.local_file),
+                    });
+                    continue;
+                }
+
+                // Reuse the warm model if the new language lives inside the same .tzf pack.
+                let same_pack = loaded
+                    .as_ref()
+                    .is_some_and(|m| m.pack_file == entry.local_file);
+                if !same_pack {
+                    // Explicitly drop the previous pack first so peak RAM stays minimal.
+                    drop(loaded.take());
+                    match load_pack_from_dir(&dir, entry.local_file) {
+                        Ok(models) => {
+                            loaded = Some(Box::new(LoadedModel {
+                                pack_file: entry.local_file,
+                                models,
+                            }));
+                        }
+                        Err(message) => {
+                            active_lang = None;
+                            on_event(AsrEvent::LanguageError {
+                                code: entry.code.to_string(),
+                                message,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                if vad.is_none() {
+                    match load_vad_from_dir(&dir) {
+                        Ok(v) => vad = Some(v),
+                        Err(message) => {
+                            drop(loaded.take());
+                            active_lang = None;
+                            on_event(AsrEvent::LanguageError {
+                                code: entry.code.to_string(),
+                                message,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                active_lang = Some(entry.code.to_string());
+                on_event(AsrEvent::LanguageReady {
+                    code: entry.code.to_string(),
+                    pack_file: entry.local_file.to_string(),
+                });
+            }
+
+            AsrCommand::Unload => {
+                active_session = None;
+                drop(loaded.take());
+                drop(vad.take());
+                active_lang = None;
+                release_unused_heap_pages();
+            }
+
+            AsrCommand::StartSession {
+                session_id,
+                postprocess,
+                trace,
+            } => {
+                active_session = None;
+                let (Some(model_box), Some(lang)) = (loaded.as_ref(), active_lang.as_deref())
+                else {
+                    on_event(AsrEvent::Final {
+                        session_id,
+                        backspaces: 0,
+                        append: String::new(),
+                        full_text: String::new(),
+                        press_enter: false,
+                        had_text: false,
+                    });
+                    continue;
+                };
+                if lang.is_empty() {
+                    on_event(AsrEvent::Final {
+                        session_id,
+                        backspaces: 0,
+                        append: String::new(),
+                        full_text: String::new(),
+                        press_enter: false,
+                        had_text: false,
+                    });
+                    continue;
+                }
+                // SAFETY: `active_session` is always dropped before `loaded` is dropped
+                // or mutated (in `LoadLanguage`, `Unload`, `FinishSession`, `CancelSession`,
+                // `Shutdown`, and at function exit before `loaded` goes out of scope).
+                let models_ref: &'static Models = unsafe { &*(&model_box.models as *const Models) };
+                let single_lang = [lang];
+                let opts = Options {
+                    start_lang: lang.to_string(),
+                    beam: LIVE_BEAM,
+                    ..Options::default()
+                };
+                let session = Session::new(models_ref, &single_lang, opts);
+                active_session = Some(ActiveSession {
+                    id: session_id,
+                    lang: lang.to_string(),
+                    session,
+                    vad_state: VadState::new(),
+                    silence: SilenceTracker::new(),
+                    postprocess,
+                    utterance_pcm: Vec::new(),
+                    committed_raw: String::new(),
+                    last_partial_raw: String::new(),
+                    vad_end: None,
+                    trace,
+                });
+            }
+
+            AsrCommand::PushPcmI16 {
+                session_id,
+                samples,
+            } => {
+                let Some(sess) = active_session.as_mut().filter(|s| s.id == session_id) else {
+                    continue;
+                };
+                if samples.is_empty() {
+                    continue;
+                }
+                let f32_chunk: Vec<f32> = samples.iter().map(|&s| s as f32 / 32_768.0).collect();
+                sess.utterance_pcm.extend_from_slice(&f32_chunk);
+
+                let events = sess.session.push(&f32_chunk);
+
+                for event in events {
+                    match event {
+                        Event::Commit(words) => {
+                            let raw = join_words(&words);
+                            sess.trace.asr_emit(1, false, &raw);
+                            if !raw.is_empty() {
+                                sess.silence.note_activity();
+                                let first_join = words
+                                    .iter()
+                                    .find(|w| !w.text.is_empty())
+                                    .is_some_and(|w| w.join);
+                                if !sess.committed_raw.is_empty() && !first_join {
+                                    sess.committed_raw.push(' ');
+                                }
+                                sess.committed_raw.push_str(&raw);
+                            }
+                            sess.last_partial_raw.clear();
+                        }
+                        Event::Partial { open, tail } => {
+                            let mut partial_words = Vec::with_capacity(open.len() + tail.len());
+                            partial_words.extend_from_slice(&open);
+                            partial_words.extend_from_slice(&tail);
+                            let partial_raw = join_words(&partial_words);
+                            sess.trace.asr_emit(1, false, &partial_raw);
+                            if !partial_raw.is_empty() && partial_raw != sess.last_partial_raw {
+                                sess.silence.note_activity();
+                                sess.last_partial_raw = partial_raw;
+                            }
+                        }
+                        Event::Replace(_) | Event::Language(_) | Event::Eou { .. } => {}
+                    }
+                }
+
+                if let Some(vad_model) = vad.as_ref()
+                    && sess
+                        .silence
+                        .observe(&f32_chunk, vad_model, &mut sess.vad_state)
+                {
+                    sess.vad_end = Some(Instant::now());
+                    sess.trace.vad_end("silence");
+                    on_event(AsrEvent::SilenceAutoStop { session_id });
+                }
+            }
+
+            AsrCommand::FinishSession {
+                session_id,
+                press_enter,
+                reason,
+            } => {
+                let Some(mut sess) = active_session.take().filter(|s| s.id == session_id) else {
+                    continue;
+                };
+                let finish_started = Instant::now();
+                let (vad_end, vad_src) = match sess.vad_end {
+                    Some(t) => (t, "vad"),
+                    None => {
+                        sess.trace.vad_end(reason);
+                        (finish_started, "manual")
+                    }
+                };
+                let raw_final = loaded.as_ref().map_or_else(String::new, |model_box| {
+                    transcribe_buffer_full(&model_box.models, &sess.utterance_pcm, &sess.lang)
+                });
+                let asr_final = Instant::now();
+                let full_text = if !raw_final.is_empty() {
+                    sess.trace.asr_emit(2, true, &raw_final);
+                    let pp_t0 = Instant::now();
+                    let processed = postproc.process(&raw_final, &sess.postprocess);
+                    sess.trace
+                        .postproc(&raw_final, &processed, pp_t0.elapsed().as_micros());
+                    finalize_transcript(&processed, &sess.postprocess)
+                } else {
+                    // Fall back to the live session if pass 2 returned no text.
+                    let mut remaining: Vec<Word> = Vec::new();
+                    for event in sess.session.finish() {
+                        if let Event::Commit(words) = event {
+                            remaining.extend(words);
+                        }
+                    }
+                    let tail_raw = join_words(&remaining);
+                    let mut combined_raw = std::mem::take(&mut sess.committed_raw);
+                    if !tail_raw.is_empty() {
+                        let first_join = remaining
+                            .iter()
+                            .find(|w| !w.text.is_empty())
+                            .is_some_and(|w| w.join);
+                        if !combined_raw.is_empty() && !first_join {
+                            combined_raw.push(' ');
+                        }
+                        combined_raw.push_str(&tail_raw);
+                    }
+                    sess.trace.asr_emit(1, true, &combined_raw);
+                    let pp_t0 = Instant::now();
+                    let processed = postproc.process(&combined_raw, &sess.postprocess);
+                    sess.trace
+                        .postproc(&combined_raw, &processed, pp_t0.elapsed().as_micros());
+                    finalize_transcript(&processed, &sess.postprocess)
+                };
+                let postproc_done = Instant::now();
+                eprintln!(
+                    "[hush-timing] session={} src={} vad_to_finish_ms={:.2} asr_final_ms={:.2} postproc_us={} total_ms={:.2}",
+                    session_id,
+                    vad_src,
+                    finish_started.duration_since(vad_end).as_secs_f64() * 1000.0,
+                    asr_final.duration_since(finish_started).as_secs_f64() * 1000.0,
+                    postproc_done.duration_since(asr_final).as_micros(),
+                    postproc_done.duration_since(vad_end).as_secs_f64() * 1000.0,
+                );
+                let had_text = !full_text.trim().is_empty();
+                let append = if had_text {
+                    full_text.clone()
+                } else {
+                    String::new()
+                };
+                drop(sess.utterance_pcm);
+                drop(sess.session);
+                release_unused_heap_pages();
+
+                on_event(AsrEvent::Final {
+                    session_id,
+                    backspaces: 0,
+                    append,
+                    full_text,
+                    press_enter,
+                    had_text,
+                });
+            }
+
+            AsrCommand::CancelSession { session_id } => {
+                if let Some(sess) = active_session.take().filter(|s| s.id == session_id) {
+                    drop(sess.utterance_pcm);
+                    drop(sess.session);
+                    release_unused_heap_pages();
+                    on_event(AsrEvent::Cancelled {
+                        session_id,
+                        backspaces_to_clear: 0,
+                    });
+                }
+            }
+
+            AsrCommand::Shutdown => {
+                active_session = None;
+                break;
+            }
+        }
+    }
+
+    // Enforce drop order: session before model weights.
+    drop(active_session);
+    drop(loaded);
+    drop(vad);
+}
+
+/// Load a single `.tzf` model pack and `silero_vad.onnx` from `dir`.
+///
+/// Files are read-only `mmap`'d for the duration of `Models::load` and unmapped
+/// immediately after, avoiding ~39 MB of transient `Malloc Large` dirty pages.
+pub fn load_pack_from_dir(dir: &Path, local_tzf: &str) -> Result<Models, String> {
+    let asr_path = dir.join(local_tzf);
+    let vad_path = dir.join(VAD_LOCAL_FILE);
+    let asr_map = MappedFile::open(&asr_path)?;
+    let vad_map = MappedFile::open(&vad_path)?;
+    let mut models = Models::load(Files {
+        asr: asr_map.as_slice(),
+        vad: vad_map.as_slice(),
+    })
+    .map_err(|e| format!("load tinyasr model {local_tzf}: {e}"))?;
+    drop(asr_map);
+    drop(vad_map);
+    let threads = recommended_perf_threads();
+    models.set_threads(threads);
+    release_unused_heap_pages();
+    Ok(models)
+}
+
+/// Load a standalone Silero VAD instance from `silero_vad.onnx` so hands-free silence
+/// tracking reads `tinyasr`'s built-in Silero VAD probabilities directly.
+pub fn load_vad_from_dir(dir: &Path) -> Result<Vad, String> {
+    let vad_path = dir.join(VAD_LOCAL_FILE);
+    let vad_map = MappedFile::open(&vad_path)?;
+    let vad = Vad::from_onnx(vad_map.as_slice()).map_err(|e| format!("load silero VAD: {e}"))?;
+    drop(vad_map);
+    release_unused_heap_pages();
+    Ok(vad)
+}
+
+/// Read-only `mmap` wrapper so large `.tzf` weights never hit `malloc` during loading.
+struct MappedFile {
+    ptr: *mut std::ffi::c_void,
+    len: usize,
+}
+
+impl MappedFile {
+    fn open(path: &Path) -> Result<Self, String> {
+        use std::os::unix::io::AsRawFd;
+        let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", path.display()))?
+            .len() as usize;
+        if len == 0 {
+            return Err(format!("empty model file: {}", path.display()));
+        }
+        const PROT_READ: i32 = 1;
+        const MAP_PRIVATE: i32 = 2;
+        const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut std::ffi::c_void;
+        }
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ,
+                MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == MAP_FAILED {
+            return Err(format!(
+                "mmap {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { ptr, len })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `ptr` is a valid read-only mapping of length `len` until `Drop`.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+        }
+        unsafe {
+            let _ = munmap(self.ptr, self.len);
+        }
+    }
+}
+
+/// Hint macOS `libmalloc` to return freed scratch pages from model loading back to the OS.
+fn release_unused_heap_pages() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// Run `tinyasr`'s full-context `beam = 4` pass over the full buffer, relying on
+/// `tinyasr::Transcription`'s built-in Silero VAD and 0.8 s tail padding instead of
+/// RMS clipping so quiet word endings are preserved.
+pub fn transcribe_buffer_full(models: &Models, pcm: &[f32], lang_code: &str) -> String {
+    assert!(
+        !lang_code.trim().is_empty() && !lang_code.contains(','),
+        "tinyasr must always receive a single explicit language code"
+    );
+    if pcm.len() < SILENCE_WINDOW_SAMPLES * 2 {
+        return String::new();
+    }
+    let single_lang = [lang_code];
+    let mut all_words: Vec<Word> = Vec::new();
+    for piece in Transcription::new(models, pcm, &single_lang, FINAL_BEAM) {
+        all_words.extend(piece);
+    }
+    join_words(&all_words).trim().to_string()
+}
+
+/// Trim trailing silence using a lightweight RMS energy threshold, then run
+/// `tinyasr`'s full-context pass using a single explicit language code.
+pub fn transcribe_buffer_trimmed(models: &Models, pcm: &[f32], lang_code: &str) -> String {
+    assert!(
+        !lang_code.trim().is_empty() && !lang_code.contains(','),
+        "tinyasr must always receive a single explicit language code"
+    );
+    let trimmed = trim_trailing_silence(
+        pcm,
+        SILENCE_RMS_THRESHOLD,
+        SILENCE_WINDOW_SAMPLES,
+        TRAILING_PAD_SAMPLES,
+    );
+    if trimmed.len() < SILENCE_WINDOW_SAMPLES * 2 {
+        return String::new();
+    }
+    let single_lang = [lang_code];
+    let mut all_words: Vec<Word> = Vec::new();
+    for piece in Transcription::new(models, trimmed, &single_lang, FINAL_BEAM) {
+        all_words.extend(piece);
+    }
+    join_words(&all_words).trim().to_string()
+}
+
+/// Trim trailing windows whose RMS energy is below `threshold`, keeping a short
+/// `pad_samples` tail after the last active window. Returns an empty slice if the
+/// entire buffer is below `threshold`.
+pub fn trim_trailing_silence(
+    samples: &[f32],
+    threshold: f32,
+    window_samples: usize,
+    pad_samples: usize,
+) -> &[f32] {
+    if samples.is_empty() || window_samples == 0 {
+        return &[];
+    }
+    let mut end = samples.len();
+    while end > 0 {
+        let start = end.saturating_sub(window_samples);
+        let rms = compute_rms_f32(&samples[start..end]);
+        if rms >= threshold {
+            let padded_end = (end + pad_samples).min(samples.len());
+            return &samples[..padded_end];
+        }
+        end = start;
+    }
+    &[]
+}
+
+pub fn compute_rms_f32(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
+    (sum_sq / samples.len() as f32).sqrt()
+}
+
+/// Join `tinyasr` words respecting `Word::join` (no leading space for CJK chars, Khmer syllables, etc.).
+pub fn join_words(words: &[Word]) -> String {
+    let mut out = String::new();
+    for w in words {
+        if w.text.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !w.join {
+            out.push(' ');
+        }
+        out.push_str(&w.text);
+    }
+    out
+}
+
+/// Format a newly committed word slice for incremental typing after prior chunks.
+pub fn format_chunk_for_append(words: &[Word], emitted_any: bool) -> String {
+    let body = join_words(words);
+    if body.is_empty() {
+        return String::new();
+    }
+    let first_join = words
+        .iter()
+        .find(|w| !w.text.is_empty())
+        .is_some_and(|w| w.join);
+    if emitted_any && !first_join {
+        format!(" {body}")
+    } else {
+        body
+    }
+}
+
+/// Format live `open` + `tail` words for incremental typing, stripping temporary `"..."`
+/// pause-continuation markers that `tinyasr` emits only for preview.
+pub fn format_partial_for_append(open: &[Word], tail: &[Word], emitted_any: bool) -> String {
+    let mut combined = Vec::with_capacity(open.len() + tail.len());
+    combined.extend_from_slice(open);
+    combined.extend_from_slice(tail);
+    let mut body = join_words(&combined);
+    if let Some(stripped) = body.strip_suffix("...") {
+        body = stripped.to_string();
+    }
+    if body.is_empty() {
+        return String::new();
+    }
+    let first_join = combined
+        .iter()
+        .find(|w| !w.text.is_empty())
+        .is_some_and(|w| w.join);
+    if emitted_any && !first_join {
+        format!(" {body}")
+    } else {
+        body
+    }
+}
+
+/// Compute `(backspaces_needed, text_to_append)` to transform `current` into `desired`
+/// using the longest common Unicode scalar (`char`) prefix.
+pub fn compute_text_diff(current: &str, desired: &str) -> (usize, String) {
+    let mut cur_chars = current.chars().peekable();
+    let mut des_chars = desired.chars().peekable();
+    let mut common_bytes = 0usize;
+    while let (Some(&c1), Some(&c2)) = (cur_chars.peek(), des_chars.peek()) {
+        if c1 == c2 {
+            common_bytes += c1.len_utf8();
+            cur_chars.next();
+            des_chars.next();
+        } else {
+            break;
+        }
+    }
+    let backspaces = cur_chars.count();
+    let to_append = desired[common_bytes..].to_string();
+    (backspaces, to_append)
+}
+
+/// Query Apple Silicon performance-core count (`hw.perflevel0.physicalcpu`), clamped to 1..=4.
+fn recommended_perf_threads() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *const std::ffi::c_void,
+                newlen: usize,
+            ) -> i32;
+        }
+        let mut count: i32 = 0;
+        let mut size = std::mem::size_of::<i32>();
+        let rc = unsafe {
+            sysctlbyname(
+                c"hw.perflevel0.physicalcpu".as_ptr(),
+                (&mut count as *mut i32).cast(),
+                &mut size,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if rc == 0 && count > 0 {
+            return (count as usize).clamp(1, 4);
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_trailing_silence_strips_quiet_tail() {
+        let mut buf = vec![0.0f32; 640]; // leading silence
+        buf.extend(std::iter::repeat_n(0.15f32, 640 * 3)); // speech
+        buf.extend(std::iter::repeat_n(0.001f32, 640 * 10)); // trailing silence
+        let trimmed = trim_trailing_silence(&buf, 0.01, 640, 1280);
+        // Leading (640) + speech (1920) + pad (1280) = 3840
+        assert_eq!(trimmed.len(), 640 * 4 + 1280);
+    }
+
+    #[test]
+    fn trim_trailing_silence_returns_empty_for_all_silence() {
+        let buf = vec![0.002f32; 640 * 5];
+        assert!(trim_trailing_silence(&buf, 0.01, 640, 640).is_empty());
+    }
+
+    #[test]
+    fn join_words_respects_join_flag() {
+        let words = vec![
+            Word {
+                text: "Hello,".into(),
+                start: 0.0,
+                end: 0.3,
+                join: false,
+            },
+            Word {
+                text: "world!".into(),
+                start: 0.3,
+                end: 0.7,
+                join: false,
+            },
+        ];
+        assert_eq!(join_words(&words), "Hello, world!");
+
+        let cjk = vec![
+            Word {
+                text: "你".into(),
+                start: 0.0,
+                end: 0.2,
+                join: false,
+            },
+            Word {
+                text: "好".into(),
+                start: 0.2,
+                end: 0.4,
+                join: true,
+            },
+        ];
+        assert_eq!(join_words(&cjk), "你好");
+    }
+
+    #[test]
+    fn silence_tracker_requires_speech_then_triggers_once() {
+        let mut tracker = SilenceTracker::new();
+        let frame = VAD_CHUNK_SAMPLES; // 512 samples = 32 ms
+
+        // Sub-threshold probabilities never arm or trigger (matches vad_on = 0.5).
+        for _ in 0..80 {
+            assert!(!tracker.observe_probability(frame, 0.45));
+        }
+        // 320 ms of speech (10 * 512 = 5120 samples) arms the tracker.
+        for _ in 0..10 {
+            assert!(!tracker.observe_probability(frame, 0.8));
+        }
+        // Hysteresis keeps speech active while prob > vad_off (0.35).
+        for _ in 0..100 {
+            assert!(!tracker.observe_probability(frame, 0.4));
+        }
+        // Drop to vad_off (0.35) exits speech; brief pause does not trigger.
+        for _ in 0..12 {
+            assert!(!tracker.observe_probability(frame, 0.35));
+        }
+        // Resuming speech resets silence counter.
+        assert!(!tracker.observe_probability(frame, 0.7));
+        for _ in 0..68 {
+            assert!(!tracker.observe_probability(frame, 0.05)); // 2.176 s
+        }
+        // ASR activity resets silence even during quiet speech.
+        tracker.note_activity();
+        for _ in 0..68 {
+            assert!(!tracker.observe_probability(frame, 0.05)); // 2.176 s
+        }
+        // Crossing 2.2 s (69 * 512 = 35_328 >= 35_200) triggers once.
+        assert!(tracker.observe_probability(frame, 0.05));
+        assert!(!tracker.observe_probability(frame, 0.05));
+    }
+
+    #[test]
+    fn format_chunk_for_append_handles_spacing_and_join() {
+        let w1 = vec![Word {
+            text: "Hello.".into(),
+            start: 0.0,
+            end: 0.4,
+            join: false,
+        }];
+        let w2 = vec![Word {
+            text: "How".into(),
+            start: 0.6,
+            end: 0.8,
+            join: false,
+        }];
+        let w_join = vec![Word {
+            text: "好".into(),
+            start: 0.9,
+            end: 1.0,
+            join: true,
+        }];
+        assert_eq!(format_chunk_for_append(&w1, false), "Hello.");
+        assert_eq!(format_chunk_for_append(&w2, true), " How");
+        assert_eq!(format_chunk_for_append(&w_join, true), "好");
+    }
+
+    #[test]
+    fn compute_text_diff_replaces_only_changed_suffix() {
+        assert_eq!(
+            compute_text_diff("Hello wor", "Hello world!"),
+            (0, "ld!".into())
+        );
+        assert_eq!(
+            compute_text_diff("a bit lattens", "a bit latency"),
+            (4, "ency".into())
+        );
+        assert_eq!(compute_text_diff("same", "same"), (0, "".into()));
+    }
+
+    #[test]
+    fn beam_widths_match_two_pass_config() {
+        assert_eq!(LIVE_BEAM, 2);
+        assert_eq!(FINAL_BEAM, 4);
+    }
+
+    #[test]
+    fn format_partial_strips_preview_ellipsis() {
+        let open = vec![Word {
+            text: "Hello...".into(),
+            start: 0.0,
+            end: 0.4,
+            join: false,
+        }];
+        assert_eq!(format_partial_for_append(&open, &[], false), "Hello");
+        assert_eq!(format_partial_for_append(&open, &[], true), " Hello");
+    }
+}

@@ -1,0 +1,30 @@
+# Rust & packaging
+/target/
+/dist/
+/scratch/
+
+# macOS & editors
+.DS_Store
+*.dSYM/
+*.swp
+*.swo
+*~
+
+# Environment & local logs
+.env*
+hush.log
+*.log
+
+# Local models & user data
+*.tzf
+*.tzf.gz
+*.onnx
+*.onnx.gz
+*.tmp
+config.toml
+dictionary.toml
+
+# Code signing artifacts
+*.p12
+*.cer
+*.mobileprovision

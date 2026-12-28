@@ -1,0 +1,1472 @@
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use core_foundation::base::{CFGetTypeID, CFRelease, CFTypeRef, TCFType};
+use core_foundation::string::CFString;
+use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, KeyCode};
+use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+use core_graphics::geometry::{CGPoint, CGSize};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSWorkspace};
+use objc2_foundation::{NSArray, NSData, NSString};
+
+use crate::diag::UtteranceTrace;
+use crate::models_manifest::{DEFAULT_PASTE_FALLBACK_CHARS, TypingSpeed};
+use crate::postprocess::is_chat_app;
+
+/// Marker UTI recognized by macOS clipboard managers to skip recording transient pasteboard writes.
+pub const TRANSIENT_PASTEBOARD_TYPE: &str = "org.nspasteboard.TransientType";
+/// Delay before restoring the user's previous clipboard contents after synthetic `Cmd+V`.
+pub const RESTORE_DELAY: Duration = Duration::from_millis(200);
+/// Brief pause after `Cmd+V` so Electron/Chromium editors commit pasted text before `Return`.
+const PASTE_SETTLE_DELAY: Duration = Duration::from_millis(35);
+/// Extra inter-key delay added for Electron/browser apps that drop rapid synthetic events.
+const ELECTRON_EXTRA_KEY_DELAY: Duration = Duration::from_millis(6);
+/// Pacing between synthetic Backspace keystrokes.
+const BACKSPACE_DELAY: Duration = Duration::from_millis(8);
+/// Settle gap between Backspaces and replacement characters.
+const BACKSPACE_SETTLE_DELAY: Duration = Duration::from_millis(5);
+/// macOS documented limit per `CGEventKeyboardSetUnicodeString` event.
+const UNICODE_CHUNK_UTF16: usize = 16;
+
+const ELECTRON_OR_BROWSER_BUNDLE_IDS: &[&str] = &[
+    "com.google.chrome",
+    "com.google.chrome.canary",
+    "org.chromium.chromium",
+    "company.thebrowser.browser",
+    "com.brave.browser",
+    "com.microsoft.edgemac",
+    "com.vivaldi.vivaldi",
+    "com.operasoftware.opera",
+    "org.mozilla.firefox",
+    "com.apple.safari",
+    "com.tinyspeck.slackmacgap",
+    "com.hnc.discord",
+    "com.microsoft.vscode",
+    "com.microsoft.vscodeinsiders",
+    "com.vscodium",
+    "com.todesktop.230313mzl4w4u92",
+    "com.exafunction.windsurf",
+    "com.google.antigravity",
+    "notion.id",
+    "md.obsidian",
+    "com.linear",
+    "com.figma.desktop",
+    "org.telegram.desktop",
+    "desktop.whatsapp",
+    "dev.tabby",
+    "co.zeit.hyper",
+    "com.spotify.client",
+];
+
+pub fn is_electron_or_browser(bundle_id: Option<&str>) -> bool {
+    bundle_id.is_some_and(|id| {
+        let lower = id.to_ascii_lowercase();
+        ELECTRON_OR_BROWSER_BUNDLE_IDS.contains(&lower.as_str())
+    })
+}
+
+/// Decide whether to inject `append` via transient `NSPasteboard` + `Cmd+V` instead of key-by-key events.
+pub fn should_paste_fallback(append: &str, bundle_id: Option<&str>, threshold: usize) -> bool {
+    if threshold == 0 || append.is_empty() {
+        return false;
+    }
+    if append.contains('\n') && is_chat_app(bundle_id) {
+        return false;
+    }
+    append.chars().count() >= threshold
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveApp {
+    pub pid: i32,
+    pub bundle_id: Option<String>,
+}
+
+/// Rectangle in macOS Accessibility global coordinates (origin at top-left of primary screen).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AxRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    /// True when the rect is an exact text caret position; false when it is a full text-box element.
+    pub is_caret: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InjectOutcome {
+    Empty,
+    /// Typed directly into the focused input box via Unicode `CGEvent`s.
+    Typed,
+    /// Wrote transient transcript, posted `Cmd+V`, and scheduled pasteboard restore.
+    Pasted,
+    /// Frontmost app changed mid-dictation; skipped typing and left text on clipboard.
+    CopiedFallback,
+    /// Failed to post events; left text on clipboard for manual paste.
+    CopiedError,
+}
+
+/// Snapshot of a single pasteboard item (all UTI types and raw bytes) for lossless restore.
+struct SavedPasteboardItem {
+    entries: Vec<(String, Vec<u8>)>,
+}
+
+/// Capture the currently frontmost application when dictation starts.
+pub fn capture_frontmost_app() -> Option<ActiveApp> {
+    autoreleasepool(|_| {
+        let ws = NSWorkspace::sharedWorkspace();
+        let app = ws.frontmostApplication()?;
+        let pid = app.processIdentifier();
+        let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
+        Some(ActiveApp { pid, bundle_id })
+    })
+}
+
+/// Locate the focused text caret (preferred) or focused text input element bounds
+/// using macOS Accessibility APIs.
+pub fn focused_input_rect() -> Option<AxRect> {
+    unsafe {
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        let focused = copy_ax_attr(sys, "AXFocusedUIElement");
+        CFRelease(sys);
+        if focused.is_null() {
+            return None;
+        }
+
+        // 1. Prefer the exact caret bounding box inside text inputs.
+        let caret = caret_rect_for_element(focused);
+        let result = caret.or_else(|| element_bounds(focused));
+        CFRelease(focused);
+        result
+    }
+}
+
+unsafe fn caret_rect_for_element(element: CFTypeRef) -> Option<AxRect> {
+    unsafe {
+        let range_val = copy_ax_attr(element, "AXSelectedTextRange");
+        if range_val.is_null() {
+            return None;
+        }
+        let attr = CFString::new("AXBoundsForRange");
+        let mut bounds_val: CFTypeRef = ptr::null();
+        let err = AXUIElementCopyParameterizedAttributeValue(
+            element,
+            attr.as_concrete_TypeRef().cast(),
+            range_val,
+            &mut bounds_val,
+        );
+        CFRelease(range_val);
+        if err != 0 || bounds_val.is_null() {
+            return None;
+        }
+        let mut rect = CGRectRaw {
+            origin: CGPoint::new(0.0, 0.0),
+            size: CGSize::new(0.0, 0.0),
+        };
+        let ok = AXValueGetValue(
+            bounds_val,
+            AX_VALUE_CGRECT,
+            (&mut rect as *mut CGRectRaw).cast(),
+        );
+        CFRelease(bounds_val);
+        if ok && rect.size.height > 0.0 && rect.size.height < 120.0 {
+            Some(AxRect {
+                x: rect.origin.x,
+                y: rect.origin.y,
+                width: rect.size.width,
+                height: rect.size.height,
+                is_caret: true,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn element_bounds(element: CFTypeRef) -> Option<AxRect> {
+    unsafe {
+        let pos_val = copy_ax_attr(element, "AXPosition");
+        let size_val = copy_ax_attr(element, "AXSize");
+        if pos_val.is_null() || size_val.is_null() {
+            if !pos_val.is_null() {
+                CFRelease(pos_val);
+            }
+            if !size_val.is_null() {
+                CFRelease(size_val);
+            }
+            return None;
+        }
+        let mut origin = CGPoint::new(0.0, 0.0);
+        let mut size = CGSize::new(0.0, 0.0);
+        let ok_pos = AXValueGetValue(
+            pos_val,
+            AX_VALUE_CGPOINT,
+            (&mut origin as *mut CGPoint).cast(),
+        );
+        let ok_size = AXValueGetValue(size_val, AX_VALUE_CGSIZE, (&mut size as *mut CGSize).cast());
+        CFRelease(pos_val);
+        CFRelease(size_val);
+        if ok_pos && ok_size && size.width > 0.0 && size.height > 0.0 {
+            Some(AxRect {
+                x: origin.x,
+                y: origin.y,
+                width: size.width,
+                height: size.height,
+                is_caret: false,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns true if a single leading space should be prepended before dictating into the
+/// currently focused Accessibility text element. Fails silently (`false`) when the app
+/// does not expose `AXValue` / `AXSelectedTextRange`.
+pub fn needs_leading_space() -> bool {
+    unsafe {
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return false;
+        }
+        let focused = copy_ax_attr(sys, "AXFocusedUIElement");
+        CFRelease(sys);
+        if focused.is_null() {
+            return false;
+        }
+
+        let result = element_needs_leading_space(focused);
+        CFRelease(focused);
+        result
+    }
+}
+
+unsafe fn element_needs_leading_space(element: CFTypeRef) -> bool {
+    unsafe {
+        let range_val = copy_ax_attr(element, "AXSelectedTextRange");
+        if range_val.is_null() {
+            return false;
+        }
+        let mut range = CFRangeRaw {
+            location: 0,
+            length: 0,
+        };
+        let ok = AXValueGetValue(
+            range_val,
+            AX_VALUE_CFRANGE,
+            (&mut range as *mut CFRangeRaw).cast(),
+        );
+        CFRelease(range_val);
+        if !ok || range.location <= 0 {
+            return false;
+        }
+
+        let value_val = copy_ax_attr(element, "AXValue");
+        if value_val.is_null() {
+            return false;
+        }
+        if CFGetTypeID(value_val) != CFString::type_id() {
+            CFRelease(value_val);
+            return false;
+        }
+        let cf_text = CFString::wrap_under_create_rule(value_val.cast());
+        let text = cf_text.to_string();
+        should_prepend_leading_space(&text, range.location)
+    }
+}
+
+/// Pure decision helper for smart leading space using `AXSelectedTextRange.location` (UTF-16 index).
+pub fn should_prepend_leading_space(value: &str, caret_utf16_pos: isize) -> bool {
+    if caret_utf16_pos <= 0 {
+        return false;
+    }
+    let target = caret_utf16_pos as usize;
+    let mut utf16_pos = 0usize;
+    let mut prev_char = None;
+    for ch in value.chars() {
+        let next_pos = utf16_pos + ch.len_utf16();
+        if next_pos > target {
+            return false;
+        }
+        prev_char = Some(ch);
+        utf16_pos = next_pos;
+        if utf16_pos == target {
+            break;
+        }
+    }
+    let Some(prev) = prev_char else {
+        return false;
+    };
+    if utf16_pos != target {
+        return false;
+    }
+    !prev.is_whitespace() && !matches!(prev, '(' | '[' | '{' | '"' | '\'')
+}
+
+unsafe fn copy_ax_attr(element: CFTypeRef, name: &str) -> CFTypeRef {
+    let attr = CFString::new(name);
+    let mut value: CFTypeRef = ptr::null();
+    let err = unsafe {
+        AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef().cast(), &mut value)
+    };
+    if err == 0 { value } else { ptr::null() }
+}
+
+/// Copy `text` onto the general pasteboard (non-transient, kept for manual pasting).
+pub fn copy_to_clipboard(text: &str) {
+    autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        let ns_text = NSString::from_str(text);
+        unsafe {
+            let _ = pb.setString_forType(&ns_text, NSPasteboardTypeString);
+        }
+    });
+}
+
+/// Apply an incremental diff (`backspaces` then Unicode `append`) directly into the
+/// focused text input box without touching the clipboard.
+pub fn apply_text_diff(
+    backspaces: usize,
+    append: &str,
+    expected_app: Option<&ActiveApp>,
+) -> InjectOutcome {
+    if backspaces == 0 && append.is_empty() {
+        return InjectOutcome::Empty;
+    }
+
+    if let Some(expected) = expected_app {
+        let current = capture_frontmost_app();
+        if current.map(|a| a.pid) != Some(expected.pid) {
+            if !append.is_empty() {
+                copy_to_clipboard(append);
+            }
+            return InjectOutcome::CopiedFallback;
+        }
+    }
+
+    if backspaces > 0 && post_backspaces(backspaces).is_err() {
+        return InjectOutcome::CopiedError;
+    }
+    if backspaces > 0 && !append.is_empty() {
+        thread::sleep(BACKSPACE_SETTLE_DELAY);
+    }
+    if !append.is_empty() && post_unicode_text(append).is_err() {
+        copy_to_clipboard(append);
+        return InjectOutcome::CopiedError;
+    }
+
+    InjectOutcome::Typed
+}
+
+trait TypeBackend: Send + 'static {
+    fn frontmost_pid(&self) -> Option<i32>;
+    fn post_backspace(&mut self) -> Result<(), ()>;
+    fn post_char(&mut self, ch: char) -> Result<(), ()>;
+    fn post_paste(&mut self, text: &str) -> Result<(), ()>;
+    fn post_newline(&mut self, shift: bool) -> Result<(), ()>;
+    fn post_return(&mut self) -> Result<(), ()>;
+    fn copy_to_clipboard(&mut self, text: &str);
+    fn on_focus_lost(&mut self, session_id: u64, copied: bool);
+    fn sleep(&self, dur: Duration);
+}
+
+struct RealTypeBackend<F> {
+    on_focus_lost: F,
+}
+
+impl<F: Fn(u64, bool) + Send + 'static> TypeBackend for RealTypeBackend<F> {
+    fn frontmost_pid(&self) -> Option<i32> {
+        capture_frontmost_app().map(|a| a.pid)
+    }
+
+    fn post_backspace(&mut self) -> Result<(), ()> {
+        post_backspaces(1)
+    }
+
+    fn post_char(&mut self, ch: char) -> Result<(), ()> {
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)?;
+        let mut utf16_buf = [0u16; 2];
+        let chunk = ch.encode_utf16(&mut utf16_buf);
+        let down = CGEvent::new_keyboard_event(source.clone(), 0, true)?;
+        let up = CGEvent::new_keyboard_event(source, 0, false)?;
+        down.set_flags(CGEventFlags::empty());
+        up.set_flags(CGEventFlags::empty());
+        down.set_string_from_utf16_unchecked(chunk);
+        up.set_string_from_utf16_unchecked(chunk);
+        down.post(CGEventTapLocation::HID);
+        up.post(CGEventTapLocation::HID);
+        Ok(())
+    }
+
+    fn post_paste(&mut self, text: &str) -> Result<(), ()> {
+        let (saved_items, change_count) = autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            let saved = snapshot_pasteboard(&pb);
+            let count = write_transient_text(&pb, text);
+            (saved, count)
+        });
+        if post_cmd_v().is_err() {
+            copy_to_clipboard(text);
+            return Err(());
+        }
+        thread::Builder::new()
+            .name("hush-pb-restore".into())
+            .spawn(move || {
+                thread::sleep(RESTORE_DELAY);
+                autoreleasepool(|_| {
+                    let pb = NSPasteboard::generalPasteboard();
+                    if pb.changeCount() == change_count {
+                        restore_pasteboard(&pb, &saved_items);
+                    }
+                });
+            })
+            .ok();
+        Ok(())
+    }
+
+    fn post_newline(&mut self, shift: bool) -> Result<(), ()> {
+        if post_return_key(shift) {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn post_return(&mut self) -> Result<(), ()> {
+        if post_return() { Ok(()) } else { Err(()) }
+    }
+
+    fn copy_to_clipboard(&mut self, text: &str) {
+        copy_to_clipboard(text);
+    }
+
+    fn on_focus_lost(&mut self, session_id: u64, copied: bool) {
+        (self.on_focus_lost)(session_id, copied);
+    }
+
+    fn sleep(&self, dur: Duration) {
+        thread::sleep(dur);
+    }
+}
+
+enum TypeJob {
+    SetTranscript {
+        session_id: u64,
+        text: String,
+    },
+    Diff {
+        session_id: u64,
+        backspaces: usize,
+        append: String,
+        expected_pid: Option<i32>,
+        shift_return: bool,
+        slow_app: bool,
+        use_paste: bool,
+    },
+    Enter {
+        session_id: u64,
+        expected_pid: Option<i32>,
+    },
+    Shutdown,
+}
+
+/// Dedicated background worker that types text smoothly character-by-character
+/// (with transient `Cmd+V` fallback for long or Electron/browser utterances) without
+/// blocking the 60 fps indicator thread, guaranteeing strict FIFO ordering before `Return`.
+pub struct TypeWorker {
+    tx: Sender<TypeJob>,
+    pending_chars: Arc<AtomicUsize>,
+    speed: Arc<AtomicU8>,
+    paste_fallback_chars: Arc<AtomicUsize>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl TypeWorker {
+    pub fn spawn(
+        initial_speed: TypingSpeed,
+        on_focus_lost: impl Fn(u64, bool) + Send + 'static,
+    ) -> Self {
+        Self::spawn_with_backend(initial_speed, RealTypeBackend { on_focus_lost })
+    }
+
+    fn spawn_with_backend(initial_speed: TypingSpeed, mut backend: impl TypeBackend) -> Self {
+        let (tx, rx) = mpsc::channel::<TypeJob>();
+        let pending_chars = Arc::new(AtomicUsize::new(0));
+        let pending_bg = Arc::clone(&pending_chars);
+        let speed = Arc::new(AtomicU8::new(initial_speed.as_u8()));
+        let speed_bg = Arc::clone(&speed);
+        let paste_fallback_chars = Arc::new(AtomicUsize::new(DEFAULT_PASTE_FALLBACK_CHARS));
+
+        let join = thread::Builder::new()
+            .name("hush-typer".into())
+            .spawn(move || {
+                let mut aborted_session: Option<u64> = None;
+                let mut session_transcript: Option<(u64, String)> = None;
+
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        TypeJob::SetTranscript { session_id, text } => {
+                            if aborted_session != Some(session_id) {
+                                session_transcript = Some((session_id, text));
+                            }
+                        }
+                        TypeJob::Diff {
+                            session_id,
+                            backspaces,
+                            append,
+                            expected_pid,
+                            shift_return,
+                            slow_app,
+                            use_paste,
+                        } => {
+                            let mut remaining = append.chars().count();
+                            if aborted_session == Some(session_id) {
+                                sub_pending(&pending_bg, remaining);
+                                continue;
+                            }
+
+                            let mut lost_focus = false;
+                            for _ in 0..backspaces {
+                                if !pid_matches(&backend, expected_pid) {
+                                    abort_session(
+                                        &mut backend,
+                                        &mut aborted_session,
+                                        &mut session_transcript,
+                                        session_id,
+                                    );
+                                    sub_pending(&pending_bg, remaining);
+                                    lost_focus = true;
+                                    break;
+                                }
+                                if backend.post_backspace().is_err() {
+                                    break;
+                                }
+                                backend.sleep(BACKSPACE_DELAY);
+                            }
+                            if lost_focus {
+                                continue;
+                            }
+
+                            if backspaces > 0 && !append.is_empty() {
+                                backend.sleep(BACKSPACE_SETTLE_DELAY);
+                            }
+
+                            if use_paste && !append.is_empty() {
+                                if !pid_matches(&backend, expected_pid) {
+                                    abort_session(
+                                        &mut backend,
+                                        &mut aborted_session,
+                                        &mut session_transcript,
+                                        session_id,
+                                    );
+                                    sub_pending(&pending_bg, remaining);
+                                    continue;
+                                }
+                                let pasted = backend.post_paste(&append);
+                                sub_pending(&pending_bg, remaining);
+                                if pasted.is_ok() {
+                                    backend.sleep(PASTE_SETTLE_DELAY);
+                                }
+                                continue;
+                            }
+
+                            for ch in append.chars() {
+                                if !pid_matches(&backend, expected_pid) {
+                                    abort_session(
+                                        &mut backend,
+                                        &mut aborted_session,
+                                        &mut session_transcript,
+                                        session_id,
+                                    );
+                                    sub_pending(&pending_bg, remaining);
+                                    break;
+                                }
+                                let posted = if ch == '\n' {
+                                    backend.post_newline(shift_return)
+                                } else {
+                                    backend.post_char(ch)
+                                };
+                                if posted.is_err() {
+                                    sub_pending(&pending_bg, remaining);
+                                    break;
+                                }
+                                remaining -= 1;
+                                let rem_total = pending_bg
+                                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                                        Some(v.saturating_sub(1))
+                                    })
+                                    .unwrap_or(0)
+                                    .saturating_sub(1);
+                                let cur_speed =
+                                    TypingSpeed::from_u8(speed_bg.load(Ordering::Relaxed));
+                                backend.sleep(char_delay_for_app(rem_total, cur_speed, slow_app));
+                            }
+                        }
+                        TypeJob::Enter {
+                            session_id,
+                            expected_pid,
+                        } => {
+                            if aborted_session == Some(session_id) {
+                                continue;
+                            }
+                            if !pid_matches(&backend, expected_pid) {
+                                abort_session(
+                                    &mut backend,
+                                    &mut aborted_session,
+                                    &mut session_transcript,
+                                    session_id,
+                                );
+                                continue;
+                            }
+                            backend.sleep(Duration::from_millis(35));
+                            if !pid_matches(&backend, expected_pid) {
+                                abort_session(
+                                    &mut backend,
+                                    &mut aborted_session,
+                                    &mut session_transcript,
+                                    session_id,
+                                );
+                                continue;
+                            }
+                            let _ = backend.post_return();
+                        }
+                        TypeJob::Shutdown => break,
+                    }
+                }
+            })
+            .expect("failed to spawn typer thread");
+
+        Self {
+            tx,
+            pending_chars,
+            speed,
+            paste_fallback_chars,
+            join: Some(join),
+        }
+    }
+
+    pub fn set_typing_speed(&self, speed: TypingSpeed) {
+        self.speed.store(speed.as_u8(), Ordering::Relaxed);
+    }
+
+    pub fn set_paste_fallback_chars(&self, threshold: usize) {
+        self.paste_fallback_chars
+            .store(threshold, Ordering::Relaxed);
+    }
+
+    pub fn set_session_transcript(&self, session_id: u64, text: String) {
+        let _ = self.tx.send(TypeJob::SetTranscript { session_id, text });
+    }
+
+    pub fn enqueue_diff(
+        &self,
+        session_id: u64,
+        backspaces: usize,
+        append: String,
+        expected_app: Option<ActiveApp>,
+    ) {
+        self.enqueue_diff_traced(session_id, backspaces, append, expected_app, false, None);
+    }
+
+    pub fn enqueue_diff_traced(
+        &self,
+        session_id: u64,
+        backspaces: usize,
+        append: String,
+        expected_app: Option<ActiveApp>,
+        is_final: bool,
+        trace: Option<UtteranceTrace>,
+    ) {
+        if backspaces == 0 && append.is_empty() {
+            return;
+        }
+        let bundle_id = expected_app.as_ref().and_then(|a| a.bundle_id.as_deref());
+        let shift_return = is_chat_app(bundle_id);
+        let slow_app = is_electron_or_browser(bundle_id);
+        let threshold = self.paste_fallback_chars.load(Ordering::Relaxed);
+        let use_paste = is_final && should_paste_fallback(&append, bundle_id, threshold);
+        if let Some(t) = trace {
+            let mode = if use_paste { "paste" } else { "cgevent" };
+            t.typeworker_enqueue(mode, is_final, &append);
+        }
+        self.pending_chars
+            .fetch_add(append.chars().count(), Ordering::Relaxed);
+        let _ = self.tx.send(TypeJob::Diff {
+            session_id,
+            backspaces,
+            append,
+            expected_pid: expected_app.map(|a| a.pid),
+            shift_return,
+            slow_app,
+            use_paste,
+        });
+    }
+
+    pub fn enqueue_enter(&self, session_id: u64, expected_app: Option<ActiveApp>) {
+        let _ = self.tx.send(TypeJob::Enter {
+            session_id,
+            expected_pid: expected_app.map(|a| a.pid),
+        });
+    }
+
+    pub fn shutdown(mut self) {
+        let _ = self.tx.send(TypeJob::Shutdown);
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for TypeWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(TypeJob::Shutdown);
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn pid_matches(backend: &impl TypeBackend, expected_pid: Option<i32>) -> bool {
+    expected_pid.is_none_or(|exp| backend.frontmost_pid() == Some(exp))
+}
+
+fn sub_pending(pending: &AtomicUsize, count: usize) {
+    if count > 0 {
+        let _ = pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub(count))
+        });
+    }
+}
+
+fn abort_session(
+    backend: &mut impl TypeBackend,
+    aborted_session: &mut Option<u64>,
+    session_transcript: &mut Option<(u64, String)>,
+    session_id: u64,
+) {
+    if *aborted_session == Some(session_id) {
+        return;
+    }
+    *aborted_session = Some(session_id);
+    let copied = if let Some((sid, text)) = session_transcript.take() {
+        if sid == session_id && !text.is_empty() {
+            backend.copy_to_clipboard(&text);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    backend.on_focus_lost(session_id, copied);
+}
+
+/// Adaptive typing delay keeps short phrases readable while catching up on fast speech.
+fn char_delay(pending: usize, speed: TypingSpeed) -> Duration {
+    let (normal, medium, fast) = speed.delays_ms();
+    let ms = if pending > 28 {
+        fast
+    } else if pending > 12 {
+        medium
+    } else {
+        normal
+    };
+    Duration::from_millis(ms)
+}
+
+fn char_delay_for_app(pending: usize, speed: TypingSpeed, slow_app: bool) -> Duration {
+    let base = char_delay(pending, speed);
+    if slow_app {
+        base + ELECTRON_EXTRA_KEY_DELAY
+    } else {
+        base
+    }
+}
+
+fn post_backspaces(count: usize) -> Result<(), ()> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)?;
+    for _ in 0..count {
+        let down = CGEvent::new_keyboard_event(source.clone(), KeyCode::DELETE, true)?;
+        let up = CGEvent::new_keyboard_event(source.clone(), KeyCode::DELETE, false)?;
+        down.set_flags(CGEventFlags::empty());
+        up.set_flags(CGEventFlags::empty());
+        down.post(CGEventTapLocation::HID);
+        up.post(CGEventTapLocation::HID);
+    }
+    Ok(())
+}
+
+/// Type `text` directly into the focused text input box using Unicode `CGEvent`s,
+/// without touching the user's clipboard.
+///
+/// Clears modifier flags on each synthetic event so a held Right Option key never
+/// mangles typed letters into Option-key symbols.
+pub fn type_text_inline(text: &str, expected_app: Option<&ActiveApp>) -> InjectOutcome {
+    if text.is_empty() {
+        return InjectOutcome::Empty;
+    }
+
+    if let Some(expected) = expected_app {
+        let current = capture_frontmost_app();
+        if current.map(|a| a.pid) != Some(expected.pid) {
+            copy_to_clipboard(text);
+            return InjectOutcome::CopiedFallback;
+        }
+    }
+
+    if post_unicode_text(text).is_err() {
+        copy_to_clipboard(text);
+        return InjectOutcome::CopiedError;
+    }
+
+    InjectOutcome::Typed
+}
+
+fn post_unicode_text(text: &str) -> Result<(), ()> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)?;
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    if utf16.is_empty() {
+        return Ok(());
+    }
+
+    let mut idx = 0usize;
+    while idx < utf16.len() {
+        let mut end = (idx + UNICODE_CHUNK_UTF16).min(utf16.len());
+        // Never split a UTF-16 surrogate pair across two events.
+        if end < utf16.len() && (0xD800..=0xDBFF).contains(&utf16[end - 1]) {
+            end -= 1;
+            if end == idx {
+                end = (idx + 2).min(utf16.len());
+            }
+        }
+        let chunk = &utf16[idx..end];
+        let down = CGEvent::new_keyboard_event(source.clone(), 0, true)?;
+        let up = CGEvent::new_keyboard_event(source.clone(), 0, false)?;
+        down.set_flags(CGEventFlags::empty());
+        up.set_flags(CGEventFlags::empty());
+        down.set_string_from_utf16_unchecked(chunk);
+        up.set_string_from_utf16_unchecked(chunk);
+        down.post(CGEventTapLocation::HID);
+        up.post(CGEventTapLocation::HID);
+        idx = end;
+    }
+    Ok(())
+}
+
+/// Post a plain `Return` (Enter) keypress to submit the focused text input box.
+pub fn post_return() -> bool {
+    post_return_key(false)
+}
+
+fn post_return_key(shift: bool) -> bool {
+    let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        return false;
+    };
+    let Ok(down) = CGEvent::new_keyboard_event(source.clone(), KeyCode::RETURN, true) else {
+        return false;
+    };
+    let Ok(up) = CGEvent::new_keyboard_event(source, KeyCode::RETURN, false) else {
+        return false;
+    };
+    let flags = if shift {
+        CGEventFlags::CGEventFlagShift
+    } else {
+        CGEventFlags::empty()
+    };
+    down.set_flags(flags);
+    up.set_flags(flags);
+    down.post(CGEventTapLocation::HID);
+    up.post(CGEventTapLocation::HID);
+    true
+}
+
+/// Inject finalized `text` into the target app via transient pasteboard + `Cmd+V`,
+/// restoring the previous pasteboard after ~150 ms.
+pub fn inject_text(text: &str, expected_app: Option<&ActiveApp>) -> InjectOutcome {
+    if text.is_empty() {
+        return InjectOutcome::Empty;
+    }
+
+    if let Some(expected) = expected_app {
+        let current = capture_frontmost_app();
+        if current.map(|a| a.pid) != Some(expected.pid) {
+            copy_to_clipboard(text);
+            return InjectOutcome::CopiedFallback;
+        }
+    }
+
+    let (saved_items, change_count) = autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        let saved = snapshot_pasteboard(&pb);
+        let count = write_transient_text(&pb, text);
+        (saved, count)
+    });
+
+    if post_cmd_v().is_err() {
+        copy_to_clipboard(text);
+        return InjectOutcome::CopiedError;
+    }
+
+    thread::Builder::new()
+        .name("hush-pb-restore".into())
+        .spawn(move || {
+            thread::sleep(RESTORE_DELAY);
+            autoreleasepool(|_| {
+                let pb = NSPasteboard::generalPasteboard();
+                if pb.changeCount() == change_count {
+                    restore_pasteboard(&pb, &saved_items);
+                }
+            });
+        })
+        .ok();
+
+    InjectOutcome::Pasted
+}
+
+fn snapshot_pasteboard(pb: &NSPasteboard) -> Vec<SavedPasteboardItem> {
+    let Some(items) = pb.pasteboardItems() else {
+        return Vec::new();
+    };
+    let mut saved = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        let types = item.types();
+        let mut entries = Vec::with_capacity(types.len());
+        for t in types.iter() {
+            if let Some(data) = item.dataForType(&t) {
+                entries.push((t.to_string(), data.to_vec()));
+            }
+        }
+        if !entries.is_empty() {
+            saved.push(SavedPasteboardItem { entries });
+        }
+    }
+    saved
+}
+
+fn write_transient_text(pb: &NSPasteboard, text: &str) -> isize {
+    pb.clearContents();
+    let ns_text = NSString::from_str(text);
+    let transient_type = NSString::from_str(TRANSIENT_PASTEBOARD_TYPE);
+    let empty_data = NSData::new();
+    unsafe {
+        let _ = pb.setString_forType(&ns_text, NSPasteboardTypeString);
+    }
+    let _ = pb.setData_forType(Some(&empty_data), &transient_type);
+    pb.changeCount()
+}
+
+fn restore_pasteboard(pb: &NSPasteboard, saved_items: &[SavedPasteboardItem]) {
+    pb.clearContents();
+    if saved_items.is_empty() {
+        return;
+    }
+    let mut new_items: Vec<Retained<NSPasteboardItem>> = Vec::with_capacity(saved_items.len());
+    for saved in saved_items {
+        let item = NSPasteboardItem::new();
+        for (uti, bytes) in &saved.entries {
+            let ns_type = NSString::from_str(uti);
+            let ns_data = NSData::with_bytes(bytes);
+            let _ = item.setData_forType(&ns_data, &ns_type);
+        }
+        new_items.push(item);
+    }
+    let refs: Vec<&objc2::runtime::ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>> =
+        new_items
+            .iter()
+            .map(|it| objc2::runtime::ProtocolObject::from_ref(&**it))
+            .collect();
+    let writing_array = NSArray::from_slice(&refs);
+    let _ = pb.writeObjects(&writing_array);
+}
+
+fn post_cmd_v() -> Result<(), ()> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)?;
+    let key_down = CGEvent::new_keyboard_event(source.clone(), KeyCode::ANSI_V, true)?;
+    let key_up = CGEvent::new_keyboard_event(source, KeyCode::ANSI_V, false)?;
+    key_down.set_flags(CGEventFlags::CGEventFlagCommand);
+    key_up.set_flags(CGEventFlags::CGEventFlagCommand);
+    key_down.post(CGEventTapLocation::HID);
+    key_up.post(CGEventTapLocation::HID);
+    Ok(())
+}
+
+#[repr(C)]
+struct CGRectRaw {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+#[repr(C)]
+struct CFRangeRaw {
+    location: isize,
+    length: isize,
+}
+
+const AX_VALUE_CGPOINT: u32 = 1;
+const AX_VALUE_CGSIZE: u32 = 2;
+const AX_VALUE_CGRECT: u32 = 3;
+const AX_VALUE_CFRANGE: u32 = 4;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXUIElementCreateSystemWide() -> CFTypeRef;
+    fn AXUIElementCopyAttributeValue(
+        element: CFTypeRef,
+        attribute: *const c_void,
+        value: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: CFTypeRef,
+        parameterized_attribute: *const c_void,
+        parameter: CFTypeRef,
+        result: *mut CFTypeRef,
+    ) -> i32;
+    fn AXValueGetValue(value: CFTypeRef, value_type: u32, value_ptr: *mut c_void) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicI32;
+
+    #[derive(Default)]
+    struct RecordedOps {
+        backspaces: usize,
+        chars: String,
+        newlines: Vec<bool>,
+        returns: usize,
+        trace: Vec<String>,
+        copied: Vec<String>,
+        focus_lost_events: Vec<(u64, bool)>,
+        sleeps: Vec<Duration>,
+    }
+
+    struct FakeBackend {
+        pid: Arc<AtomicI32>,
+        switch_after_chars: Option<(usize, i32)>,
+        switch_after_backspaces: Option<(usize, i32)>,
+        ops: Arc<Mutex<RecordedOps>>,
+    }
+
+    impl TypeBackend for FakeBackend {
+        fn frontmost_pid(&self) -> Option<i32> {
+            Some(self.pid.load(Ordering::SeqCst))
+        }
+
+        fn post_backspace(&mut self) -> Result<(), ()> {
+            let mut ops = self.ops.lock().unwrap();
+            ops.backspaces += 1;
+            ops.trace.push("bs".into());
+            if let Some((limit, next_pid)) = self.switch_after_backspaces
+                && ops.backspaces == limit
+            {
+                self.pid.store(next_pid, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        fn post_char(&mut self, ch: char) -> Result<(), ()> {
+            let mut ops = self.ops.lock().unwrap();
+            ops.chars.push(ch);
+            ops.trace.push(format!("ch:{ch}"));
+            if let Some((limit, next_pid)) = self.switch_after_chars
+                && ops.chars.chars().count() == limit
+            {
+                self.pid.store(next_pid, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        fn post_paste(&mut self, text: &str) -> Result<(), ()> {
+            let mut ops = self.ops.lock().unwrap();
+            ops.chars.push_str(text);
+            ops.trace.push(format!("paste:{text}"));
+            Ok(())
+        }
+
+        fn post_newline(&mut self, shift: bool) -> Result<(), ()> {
+            let mut ops = self.ops.lock().unwrap();
+            ops.newlines.push(shift);
+            ops.trace.push("nl".into());
+            Ok(())
+        }
+
+        fn post_return(&mut self) -> Result<(), ()> {
+            let mut ops = self.ops.lock().unwrap();
+            ops.returns += 1;
+            ops.trace.push("enter".into());
+            Ok(())
+        }
+
+        fn copy_to_clipboard(&mut self, text: &str) {
+            self.ops.lock().unwrap().copied.push(text.to_string());
+        }
+
+        fn on_focus_lost(&mut self, session_id: u64, copied: bool) {
+            self.ops
+                .lock()
+                .unwrap()
+                .focus_lost_events
+                .push((session_id, copied));
+        }
+
+        fn sleep(&self, dur: Duration) {
+            self.ops.lock().unwrap().sleeps.push(dur);
+        }
+    }
+
+    #[test]
+    fn char_delay_uses_adaptive_thresholds_for_all_presets() {
+        assert_eq!(char_delay(0, TypingSpeed::Slow), Duration::from_millis(50));
+        assert_eq!(char_delay(12, TypingSpeed::Slow), Duration::from_millis(50));
+        assert_eq!(char_delay(13, TypingSpeed::Slow), Duration::from_millis(30));
+        assert_eq!(char_delay(28, TypingSpeed::Slow), Duration::from_millis(30));
+        assert_eq!(char_delay(29, TypingSpeed::Slow), Duration::from_millis(16));
+
+        assert_eq!(
+            char_delay(0, TypingSpeed::Natural),
+            Duration::from_millis(32)
+        );
+        assert_eq!(
+            char_delay(13, TypingSpeed::Natural),
+            Duration::from_millis(18)
+        );
+        assert_eq!(
+            char_delay(29, TypingSpeed::Natural),
+            Duration::from_millis(9)
+        );
+
+        assert_eq!(char_delay(0, TypingSpeed::Fast), Duration::from_millis(16));
+        assert_eq!(char_delay(13, TypingSpeed::Fast), Duration::from_millis(10));
+        assert_eq!(char_delay(29, TypingSpeed::Fast), Duration::from_millis(5));
+    }
+
+    #[test]
+    fn smart_leading_space_decision_handles_boundaries() {
+        // Empty field or start of line.
+        assert!(!should_prepend_leading_space("", 0));
+        assert!(!should_prepend_leading_space("hello", 0));
+        assert!(!should_prepend_leading_space("hello", -1));
+
+        // Preceded by whitespace.
+        assert!(!should_prepend_leading_space("hello ", 6));
+        assert!(!should_prepend_leading_space("hello\n", 6));
+        assert!(!should_prepend_leading_space("hello\t", 6));
+
+        // Preceded by opening bracket or quote.
+        assert!(!should_prepend_leading_space("(", 1));
+        assert!(!should_prepend_leading_space("[", 1));
+        assert!(!should_prepend_leading_space("{", 1));
+        assert!(!should_prepend_leading_space("\"", 1));
+        assert!(!should_prepend_leading_space("'", 1));
+
+        // Preceded by period, letter, or emoji (UTF-16 surrogate pair).
+        assert!(should_prepend_leading_space("hello.", 6));
+        assert!(should_prepend_leading_space("hello", 5));
+        assert!(should_prepend_leading_space("hello world", 5));
+        assert!(should_prepend_leading_space("🎉", 2));
+
+        // Out-of-bounds or mid-surrogate caret fails safely.
+        assert!(!should_prepend_leading_space("hi", 99));
+        assert!(!should_prepend_leading_space("🎉", 1));
+    }
+
+    #[test]
+    fn type_worker_translates_newlines_and_updates_speed_live() {
+        let pid = Arc::new(AtomicI32::new(10));
+        let ops = Arc::new(Mutex::new(RecordedOps::default()));
+        let worker = TypeWorker::spawn_with_backend(
+            TypingSpeed::Slow,
+            FakeBackend {
+                pid,
+                switch_after_chars: None,
+                switch_after_backspaces: None,
+                ops: Arc::clone(&ops),
+            },
+        );
+        worker.set_typing_speed(TypingSpeed::Fast);
+        worker.enqueue_diff(
+            1,
+            0,
+            "a\nb".into(),
+            Some(ActiveApp {
+                pid: 10,
+                bundle_id: Some("com.apple.Notes".into()),
+            }),
+        );
+        worker.enqueue_diff(
+            1,
+            0,
+            "c\nd".into(),
+            Some(ActiveApp {
+                pid: 10,
+                bundle_id: Some("com.tinyspeck.slackmacgap".into()),
+            }),
+        );
+        worker.shutdown();
+
+        let ops = ops.lock().unwrap();
+        assert_eq!(ops.chars, "abcd");
+        assert_eq!(ops.newlines, vec![false, true]);
+        assert_eq!(
+            ops.sleeps,
+            vec![
+                Duration::from_millis(16),
+                Duration::from_millis(16),
+                Duration::from_millis(16),
+                Duration::from_millis(22),
+                Duration::from_millis(22),
+                Duration::from_millis(22),
+            ]
+        );
+    }
+
+    #[test]
+    fn type_worker_aborts_mid_chars_and_copies_full_transcript() {
+        let pid = Arc::new(AtomicI32::new(100));
+        let ops = Arc::new(Mutex::new(RecordedOps::default()));
+        let worker = TypeWorker::spawn_with_backend(
+            TypingSpeed::Slow,
+            FakeBackend {
+                pid: Arc::clone(&pid),
+                switch_after_chars: Some((3, 200)),
+                switch_after_backspaces: None,
+                ops: Arc::clone(&ops),
+            },
+        );
+        let app = Some(ActiveApp {
+            pid: 100,
+            bundle_id: None,
+        });
+        worker.set_session_transcript(7, "hello world".into());
+        worker.enqueue_diff(7, 0, "hello ".into(), app.clone());
+        worker.enqueue_diff(7, 0, "world".into(), app.clone());
+        worker.enqueue_enter(7, app);
+        worker.shutdown();
+
+        let ops = ops.lock().unwrap();
+        assert_eq!(ops.chars, "hel");
+        assert_eq!(ops.backspaces, 0);
+        assert_eq!(ops.returns, 0);
+        assert_eq!(ops.copied, vec!["hello world"]);
+        assert_eq!(ops.focus_lost_events, vec![(7, true)]);
+    }
+
+    #[test]
+    fn type_worker_aborts_mid_backspaces_and_drops_replacement_and_enter() {
+        let pid = Arc::new(AtomicI32::new(42));
+        let ops = Arc::new(Mutex::new(RecordedOps::default()));
+        let worker = TypeWorker::spawn_with_backend(
+            TypingSpeed::Slow,
+            FakeBackend {
+                pid: Arc::clone(&pid),
+                switch_after_chars: None,
+                switch_after_backspaces: Some((1, 99)),
+                ops: Arc::clone(&ops),
+            },
+        );
+        let app = Some(ActiveApp {
+            pid: 42,
+            bundle_id: None,
+        });
+        worker.set_session_transcript(3, "fixed text".into());
+        worker.enqueue_diff(3, 3, "fixed".into(), app.clone());
+        worker.enqueue_enter(3, app);
+        worker.shutdown();
+
+        let ops = ops.lock().unwrap();
+        assert_eq!(ops.backspaces, 1);
+        assert!(ops.chars.is_empty());
+        assert_eq!(ops.returns, 0);
+        assert_eq!(ops.copied, vec!["fixed text"]);
+        assert_eq!(ops.focus_lost_events, vec![(3, true)]);
+    }
+
+    #[test]
+    fn type_worker_applies_final_diff_before_enter() {
+        let pid = Arc::new(AtomicI32::new(77));
+        let ops = Arc::new(Mutex::new(RecordedOps::default()));
+        let worker = TypeWorker::spawn_with_backend(
+            TypingSpeed::Fast,
+            FakeBackend {
+                pid,
+                switch_after_chars: None,
+                switch_after_backspaces: None,
+                ops: Arc::clone(&ops),
+            },
+        );
+        let app = Some(ActiveApp {
+            pid: 77,
+            bundle_id: None,
+        });
+        worker.set_session_transcript(9, "run cargo test".into());
+        worker.enqueue_diff_traced(9, 0, "hi".into(), app.clone(), true, None);
+        worker.enqueue_enter(9, app);
+        worker.shutdown();
+
+        let ops = ops.lock().unwrap();
+        assert_eq!(ops.backspaces, 0);
+        assert_eq!(ops.chars, "hi");
+        assert_eq!(ops.returns, 1);
+        assert_eq!(ops.trace, vec!["ch:h", "ch:i", "enter"]);
+    }
+
+    #[test]
+    fn paste_fallback_and_electron_pacing_rules() {
+        let short = "hello world";
+        let medium = "this phrase is longer than twenty four chars but under 120 chars";
+        let long = "a".repeat(DEFAULT_PASTE_FALLBACK_CHARS);
+
+        assert!(!should_paste_fallback(short, Some("com.apple.Notes"), 120));
+        assert!(!should_paste_fallback(medium, Some("com.apple.Notes"), 120));
+        assert!(!should_paste_fallback(
+            medium,
+            Some("com.microsoft.VSCode"),
+            120
+        ));
+        assert!(should_paste_fallback(&long, Some("com.apple.Notes"), 120));
+        assert!(should_paste_fallback(
+            &long,
+            Some("com.microsoft.VSCode"),
+            120
+        ));
+        // Threshold 0 disables paste fallback everywhere.
+        assert!(!should_paste_fallback(
+            &long,
+            Some("com.microsoft.VSCode"),
+            0
+        ));
+        // Chat apps with newlines type char-by-char to preserve Shift+Return.
+        assert!(!should_paste_fallback(
+            &format!("{}\n{}", "a".repeat(60), "b".repeat(60)),
+            Some("com.tinyspeck.slackmacgap"),
+            120
+        ));
+
+        assert_eq!(
+            char_delay_for_app(0, TypingSpeed::Fast, false),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            char_delay_for_app(0, TypingSpeed::Fast, true),
+            Duration::from_millis(22)
+        );
+    }
+
+    #[test]
+    fn type_worker_uses_paste_fallback_before_enter_and_respects_focus() {
+        let pid = Arc::new(AtomicI32::new(55));
+        let ops = Arc::new(Mutex::new(RecordedOps::default()));
+        let worker = TypeWorker::spawn_with_backend(
+            TypingSpeed::Fast,
+            FakeBackend {
+                pid: Arc::clone(&pid),
+                switch_after_chars: None,
+                switch_after_backspaces: None,
+                ops: Arc::clone(&ops),
+            },
+        );
+        worker.set_paste_fallback_chars(20);
+        let app = Some(ActiveApp {
+            pid: 55,
+            bundle_id: Some("com.apple.Notes".into()),
+        });
+        let text = "hello world from paste fallback";
+        worker.set_session_transcript(12, text.into());
+        // Non-final commits must stay on CGEvent even when longer than the paste threshold.
+        worker.enqueue_diff_traced(12, 0, "draft ".into(), app.clone(), false, None);
+        worker.enqueue_diff_traced(12, 1, text.into(), app.clone(), true, None);
+        worker.enqueue_enter(12, app);
+        worker.shutdown();
+
+        let ops = ops.lock().unwrap();
+        assert_eq!(
+            ops.trace,
+            vec![
+                "ch:d".to_string(),
+                "ch:r".to_string(),
+                "ch:a".to_string(),
+                "ch:f".to_string(),
+                "ch:t".to_string(),
+                "ch: ".to_string(),
+                "bs".to_string(),
+                format!("paste:{text}"),
+                "enter".to_string()
+            ]
+        );
+
+        // Non-final diff in Electron also stays on CGEvent even past the Electron threshold.
+        let pid_el = Arc::new(AtomicI32::new(66));
+        let ops_el = Arc::new(Mutex::new(RecordedOps::default()));
+        let worker_el = TypeWorker::spawn_with_backend(
+            TypingSpeed::Fast,
+            FakeBackend {
+                pid: pid_el,
+                switch_after_chars: None,
+                switch_after_backspaces: None,
+                ops: Arc::clone(&ops_el),
+            },
+        );
+        worker_el.set_paste_fallback_chars(10);
+        let electron_app = Some(ActiveApp {
+            pid: 66,
+            bundle_id: Some("com.microsoft.VSCode".into()),
+        });
+        worker_el.enqueue_diff_traced(
+            14,
+            0,
+            "committed sentence past threshold".into(),
+            electron_app,
+            false,
+            None,
+        );
+        worker_el.shutdown();
+        let ops_el = ops_el.lock().unwrap();
+        assert!(ops_el.trace.iter().all(|e| !e.starts_with("paste:")));
+
+        // Changing PID before final paste aborts without pasting or pressing Enter.
+        let pid2 = Arc::new(AtomicI32::new(10));
+        let ops2 = Arc::new(Mutex::new(RecordedOps::default()));
+        let worker2 = TypeWorker::spawn_with_backend(
+            TypingSpeed::Fast,
+            FakeBackend {
+                pid: pid2,
+                switch_after_chars: None,
+                switch_after_backspaces: None,
+                ops: Arc::clone(&ops2),
+            },
+        );
+        worker2.set_paste_fallback_chars(10);
+        let expected_app = Some(ActiveApp {
+            pid: 99,
+            bundle_id: Some("com.google.Chrome".into()),
+        });
+        worker2.set_session_transcript(13, "never paste this".into());
+        worker2.enqueue_diff_traced(
+            13,
+            0,
+            "never paste this".into(),
+            expected_app.clone(),
+            true,
+            None,
+        );
+        worker2.enqueue_enter(13, expected_app);
+        worker2.shutdown();
+
+        let ops2 = ops2.lock().unwrap();
+        assert!(ops2.trace.is_empty());
+        assert_eq!(ops2.copied, vec!["never paste this"]);
+        assert_eq!(ops2.focus_lost_events, vec![(13, true)]);
+    }
+}
