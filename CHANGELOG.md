@@ -3,6 +3,16 @@
 All notable changes to Hush are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Changed default `typing_speed` from `slow` to `natural`.
+- Gated `UtteranceTrace` (`src/diag.rs`) and `[hush-timing]` (`src/asr.rs`) `stderr` output behind `HUSH_DIAG=1` (silent by default).
+
+### Fixed
+- Added `EnvironmentVariables.MallocLargeCache = "0"` to generated `~/Library/LaunchAgents/com.saikumargudelly.hush.plist` and automatically upgrade existing LaunchAgent plists missing it at startup (preserving `ProgramArguments`).
+- Capped `ActiveSession::utterance_pcm` at `MAX_UTTERANCE_SECS = 120` (`1,920,000` `f32` samples / ~7.7 MB) using a dedicated `AsrEvent::MaxLengthStop` event that finishes both push-to-talk and hands-free sessions immediately, resets the hotkey state so a later release never finishes twice, and never presses `Return`.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added

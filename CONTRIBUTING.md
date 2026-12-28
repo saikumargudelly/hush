@@ -28,7 +28,7 @@ Before opening a PR, run the full check suite:
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-All 37 unit tests run without a microphone, Accessibility permission, or downloaded models.
+All 45 unit tests run without a microphone, Accessibility permission, or downloaded models.
 
 If your change touches memory allocation, model loading, timers, or AppKit views, also verify idle CPU and `phys_footprint` on the release bundle (see [docs/OPERATIONS.md](docs/OPERATIONS.md)).
 

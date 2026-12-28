@@ -840,8 +840,8 @@ pub const LANGUAGES: &[LanguageEntry] = &[
 #[serde(rename_all = "lowercase")]
 pub enum TypingSpeed {
     Fast,
-    Natural,
     #[default]
+    Natural,
     Slow,
 }
 
@@ -918,7 +918,7 @@ impl Default for AppConfig {
             auto_enter_on_silence: true,
             remove_fillers: true,
             romanize_output: true,
-            typing_speed: TypingSpeed::Slow,
+            typing_speed: TypingSpeed::Natural,
             paste_fallback_chars: DEFAULT_PASTE_FALLBACK_CHARS,
         }
     }
@@ -1358,18 +1358,15 @@ mod tests {
         .unwrap();
         assert!(!load_config_from(&cfg_file).romanize_output);
 
-        // Verify natural preset roundtrips too.
-        let natural = AppConfig {
-            typing_speed: TypingSpeed::Natural,
+        // Verify slow preset roundtrips too.
+        let slow = AppConfig {
+            typing_speed: TypingSpeed::Slow,
             ..cfg
         };
-        save_config_to(&cfg_file, &natural).unwrap();
-        assert_eq!(
-            load_config_from(&cfg_file).typing_speed,
-            TypingSpeed::Natural
-        );
+        save_config_to(&cfg_file, &slow).unwrap();
+        assert_eq!(load_config_from(&cfg_file).typing_speed, TypingSpeed::Slow);
 
-        // Existing configs without new keys default toggles to true and typing_speed to slow.
+        // Existing configs without new keys default toggles to true and typing_speed to natural.
         fs::write(
             &cfg_file,
             "active_language = \"en\"\ninstalled_packs = []\n",
@@ -1379,7 +1376,7 @@ mod tests {
         assert!(legacy.auto_enter_on_silence);
         assert!(legacy.remove_fillers);
         assert!(legacy.romanize_output);
-        assert_eq!(legacy.typing_speed, TypingSpeed::Slow);
+        assert_eq!(legacy.typing_speed, TypingSpeed::Natural);
         assert_eq!(legacy.paste_fallback_chars, DEFAULT_PASTE_FALLBACK_CHARS);
         assert_eq!(TypingSpeed::Fast.delays_ms(), (16, 10, 5));
         assert_eq!(TypingSpeed::Natural.delays_ms(), (32, 18, 9));

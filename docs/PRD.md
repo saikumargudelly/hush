@@ -47,7 +47,7 @@ Hush provides fast, local-only, menu-bar dictation that stays completely idle wh
 1. User double-taps **Right Option** within `450 ms` (each tap `< 250 ms`).
 2. Dictation locks into hands-free mode (`hands_free = true`).
 3. User speaks at least `320 ms` (arming Silero VAD) and pauses for `2.2 s`.
-4. `SilenceTracker` triggers auto-stop; Hush closes the mic, runs pass 2, injects the text, and—if **Auto-Enter on Silence** is enabled and text is non-empty—appends `Return` strictly after injection completes.
+4. `SilenceTracker` triggers auto-stop; Hush closes the mic, runs pass 2, injects the text, and—if **Auto-Enter on Silence** is enabled and text is non-empty—appends `Return` strictly after injection completes. If any session hits the `120 s` hard cap (`MAX_UTTERANCE_SECS`), Hush emits `AsrEvent::MaxLengthStop` to stop recording immediately, finish and type the transcript once (without pressing `Return`), and ignore any later key release.
 5. Pressing **Right Option** once or **Esc** cancels/stops manually before silence triggers.
 
 ### 3. First-Run Onboarding & Language Pack Download
@@ -74,12 +74,10 @@ Hush provides fast, local-only, menu-bar dictation that stays completely idle wh
 | Idle CPU | `0.0%` | Timers invalidated & mic dropped when idle |
 | Idle `phys_footprint` | `< 100 MB` (`~70.6 MB` cold idle probe, `68 MB` live) | Requires `MallocLargeCache=0` |
 | Leaks | `0` in controlled probe | `autoreleasepool` on background Obj-C paths |
-| Testability | Pure unit tests without mic/AX/models | `37 passed` in `0.01 s` |
+| Testability | Pure unit tests without mic/AX/models | `45 passed` in `0.01 s` |
 
-## Future Backlog (Not Implemented in `v0.1.0`)
+## Future Backlog
 
-- Gate `UtteranceTrace` (`src/diag.rs`) and `[hush-timing]` stderr logs behind an opt-in `HUSH_DIAG=1` environment variable.
-- LaunchAgent `MallocLargeCache=0` propagation (launch via `open` or include `EnvironmentVariables` in the generated plist).
 - Live hot-reload of `dictionary.toml` without restarting Hush.
 - Configurable global hotkey binding and silence timeout in `config.toml`.
 - Optional LaunchAgent registration/unregistration via `launchctl` or `SMAppService` instead of plist file presence alone.

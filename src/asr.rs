@@ -30,6 +30,9 @@ pub const VAD_CHUNK_SAMPLES: usize = 512;
 pub const MIN_SPEECH_SAMPLES: usize = SAMPLE_RATE as usize * 320 / 1000;
 /// Trailing silence duration (samples at 16 kHz) that stops hands-free dictation and presses Enter (2.2 s).
 pub const AUTO_STOP_SILENCE_SAMPLES: usize = SAMPLE_RATE as usize * 2200 / 1000;
+/// Hard cap on utterance PCM retained for the `beam = 4` second pass (120 s at 16 kHz, ~7.7 MB).
+pub const MAX_UTTERANCE_SECS: usize = 120;
+pub const MAX_UTTERANCE_SAMPLES: usize = SAMPLE_RATE as usize * MAX_UTTERANCE_SECS;
 /// Beam width for live sessions (2 is ~2x faster than 4 on Apple Silicon with virtually identical WER).
 const LIVE_BEAM: usize = 2;
 /// Beam width for the full-context second pass run once when the utterance stops.
@@ -153,6 +156,10 @@ pub enum AsrEvent {
     SilenceAutoStop {
         session_id: u64,
     },
+    /// Fired once when `utterance_pcm` hits `MAX_UTTERANCE_SAMPLES`; never presses Return.
+    MaxLengthStop {
+        session_id: u64,
+    },
     Final {
         session_id: u64,
         /// Final diff backspaces to reconcile the open text on screen.
@@ -161,7 +168,7 @@ pub enum AsrEvent {
         append: String,
         /// Full post-processed transcript for this dictation session.
         full_text: String,
-        /// True when `FinishSession` came from silence auto-stop and should press Enter.
+        /// True when `FinishSession` came from silence auto-stop and should press Enter (never true for `max_length`).
         press_enter: bool,
         /// True if any text was emitted during the session (so Enter never fires on empty speech).
         had_text: bool,
@@ -187,6 +194,8 @@ struct ActiveSession {
     postprocess: PostProcessOptions,
     /// Full 16 kHz mono utterance retained until session stop for the `beam = 4` second pass.
     utterance_pcm: Vec<f32>,
+    /// True once `utterance_pcm` reached `MAX_UTTERANCE_SAMPLES` and auto-finish was emitted.
+    cap_triggered: bool,
     /// Raw committed text from the live session, retained only as fallback if pass 2 returns empty.
     committed_raw: String,
     /// Latest partial text seen from `tinyasr`, used only to refresh silence activity tracking.
@@ -375,6 +384,7 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                     silence: SilenceTracker::new(),
                     postprocess,
                     utterance_pcm: Vec::new(),
+                    cap_triggered: false,
                     committed_raw: String::new(),
                     last_partial_raw: String::new(),
                     vad_end: None,
@@ -389,13 +399,21 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                 let Some(sess) = active_session.as_mut().filter(|s| s.id == session_id) else {
                     continue;
                 };
-                if samples.is_empty() {
+                if samples.is_empty() || sess.cap_triggered {
                     continue;
                 }
                 let f32_chunk: Vec<f32> = samples.iter().map(|&s| s as f32 / 32_768.0).collect();
-                sess.utterance_pcm.extend_from_slice(&f32_chunk);
+                let prev_len = sess.utterance_pcm.len();
+                let hit_cap = append_capped_pcm(
+                    &mut sess.utterance_pcm,
+                    &mut sess.cap_triggered,
+                    &f32_chunk,
+                    MAX_UTTERANCE_SAMPLES,
+                );
+                let accepted_len = sess.utterance_pcm.len() - prev_len;
+                let accepted = &f32_chunk[..accepted_len];
 
-                let events = sess.session.push(&f32_chunk);
+                let events = sess.session.push(accepted);
 
                 for event in events {
                     match event {
@@ -430,14 +448,16 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                     }
                 }
 
-                if let Some(vad_model) = vad.as_ref()
-                    && sess
-                        .silence
-                        .observe(&f32_chunk, vad_model, &mut sess.vad_state)
+                let vad_triggered = !hit_cap
+                    && vad
+                        .as_ref()
+                        .is_some_and(|m| sess.silence.observe(accepted, m, &mut sess.vad_state));
+                if let Some((ev, reason)) =
+                    resolve_auto_stop_event(session_id, hit_cap, vad_triggered)
                 {
                     sess.vad_end = Some(Instant::now());
-                    sess.trace.vad_end("silence");
-                    on_event(AsrEvent::SilenceAutoStop { session_id });
+                    sess.trace.vad_end(reason);
+                    on_event(ev);
                 }
             }
 
@@ -446,6 +466,7 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                 press_enter,
                 reason,
             } => {
+                let press_enter = press_enter && reason != "max_length";
                 let Some(mut sess) = active_session.take().filter(|s| s.id == session_id) else {
                     continue;
                 };
@@ -496,15 +517,17 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                     finalize_transcript(&processed, &sess.postprocess)
                 };
                 let postproc_done = Instant::now();
-                eprintln!(
-                    "[hush-timing] session={} src={} vad_to_finish_ms={:.2} asr_final_ms={:.2} postproc_us={} total_ms={:.2}",
-                    session_id,
-                    vad_src,
-                    finish_started.duration_since(vad_end).as_secs_f64() * 1000.0,
-                    asr_final.duration_since(finish_started).as_secs_f64() * 1000.0,
-                    postproc_done.duration_since(asr_final).as_micros(),
-                    postproc_done.duration_since(vad_end).as_secs_f64() * 1000.0,
-                );
+                if crate::diag::enabled() {
+                    eprintln!(
+                        "[hush-timing] session={} src={} vad_to_finish_ms={:.2} asr_final_ms={:.2} postproc_us={} total_ms={:.2}",
+                        session_id,
+                        vad_src,
+                        finish_started.duration_since(vad_end).as_secs_f64() * 1000.0,
+                        asr_final.duration_since(finish_started).as_secs_f64() * 1000.0,
+                        postproc_done.duration_since(asr_final).as_micros(),
+                        postproc_done.duration_since(vad_end).as_secs_f64() * 1000.0,
+                    );
+                }
                 let had_text = !full_text.trim().is_empty();
                 let append = if had_text {
                     full_text.clone()
@@ -647,6 +670,41 @@ impl Drop for MappedFile {
         unsafe {
             let _ = munmap(self.ptr, self.len);
         }
+    }
+}
+
+/// Append `chunk` into `pcm` up to `max_samples`. Returns `true` once when the cap is hit.
+fn append_capped_pcm(
+    pcm: &mut Vec<f32>,
+    cap_triggered: &mut bool,
+    chunk: &[f32],
+    max_samples: usize,
+) -> bool {
+    if *cap_triggered || chunk.is_empty() {
+        return false;
+    }
+    let remaining = max_samples.saturating_sub(pcm.len());
+    let take = chunk.len().min(remaining);
+    pcm.extend_from_slice(&chunk[..take]);
+    if pcm.len() >= max_samples {
+        *cap_triggered = true;
+        true
+    } else {
+        false
+    }
+}
+
+fn resolve_auto_stop_event(
+    session_id: u64,
+    hit_cap: bool,
+    vad_triggered: bool,
+) -> Option<(AsrEvent, &'static str)> {
+    if hit_cap {
+        Some((AsrEvent::MaxLengthStop { session_id }, "max_length"))
+    } else if vad_triggered {
+        Some((AsrEvent::SilenceAutoStop { session_id }, "silence"))
+    } else {
+        None
     }
 }
 
@@ -993,5 +1051,54 @@ mod tests {
         }];
         assert_eq!(format_partial_for_append(&open, &[], false), "Hello");
         assert_eq!(format_partial_for_append(&open, &[], true), " Hello");
+    }
+
+    #[test]
+    fn utterance_pcm_cap_stops_growth_and_triggers_once() {
+        assert_eq!(MAX_UTTERANCE_SECS, 120);
+        assert_eq!(MAX_UTTERANCE_SAMPLES, 1_920_000);
+
+        let mut pcm = Vec::new();
+        let mut triggered = false;
+        let max = 100;
+
+        assert!(!append_capped_pcm(
+            &mut pcm,
+            &mut triggered,
+            &[0.1; 60],
+            max
+        ));
+        assert_eq!(pcm.len(), 60);
+        assert!(!triggered);
+
+        assert!(append_capped_pcm(&mut pcm, &mut triggered, &[0.2; 80], max));
+        assert_eq!(pcm.len(), max);
+        assert!(triggered);
+
+        // Subsequent pushes after hitting the cap neither grow the buffer nor re-trigger finalize.
+        assert!(!append_capped_pcm(
+            &mut pcm,
+            &mut triggered,
+            &[0.3; 50],
+            max
+        ));
+        assert_eq!(pcm.len(), max);
+    }
+
+    #[test]
+    fn resolve_auto_stop_event_prefers_max_length_over_silence() {
+        assert!(matches!(
+            resolve_auto_stop_event(7, true, false),
+            Some((AsrEvent::MaxLengthStop { session_id: 7 }, "max_length"))
+        ));
+        assert!(matches!(
+            resolve_auto_stop_event(7, true, true),
+            Some((AsrEvent::MaxLengthStop { session_id: 7 }, "max_length"))
+        ));
+        assert!(matches!(
+            resolve_auto_stop_event(7, false, true),
+            Some((AsrEvent::SilenceAutoStop { session_id: 7 }, "silence"))
+        ));
+        assert!(resolve_auto_stop_event(7, false, false).is_none());
     }
 }

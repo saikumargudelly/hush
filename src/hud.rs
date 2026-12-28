@@ -68,21 +68,88 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn set_launch_at_login(enabled: bool) -> Result<(), String> {
-    let plist_path = launch_agent_plist_path();
-    if !enabled {
-        return match fs::remove_file(&plist_path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("remove launch agent: {e}")),
-        };
-    }
-    let exe = std::env::current_exe().map_err(|e| format!("resolve executable: {e}"))?;
-    let exe_escaped = xml_escape(&exe.to_string_lossy());
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn plist_has_malloc_large_cache_zero(plist: &str) -> bool {
+    let Some(env_pos) = plist.find("<key>EnvironmentVariables</key>") else {
+        return false;
+    };
+    let after_env = &plist[env_pos..];
+    let Some(dict_start) = after_env.find("<dict>") else {
+        return false;
+    };
+    let dict_body = &after_env[dict_start + "<dict>".len()..];
+    let Some(dict_end) = dict_body.find("</dict>") else {
+        return false;
+    };
+    let env_dict = &dict_body[..dict_end];
+    let Some(key_pos) = env_dict.find("<key>MallocLargeCache</key>") else {
+        return false;
+    };
+    let after_key = env_dict[key_pos + "<key>MallocLargeCache</key>".len()..].trim_start();
+    after_key.starts_with("<string>0</string>")
+}
+
+fn extract_program_argument(plist: &str) -> Option<String> {
+    let args_pos = plist.find("<key>ProgramArguments</key>")?;
+    let after_args = &plist[args_pos..];
+    let arr_start = after_args.find("<array>")?;
+    let arr_body = &after_args[arr_start + "<array>".len()..];
+    let arr_end = arr_body.find("</array>")?;
+    let arr = &arr_body[..arr_end];
+    let s_start = arr.find("<string>")? + "<string>".len();
+    let s_end = arr[s_start..].find("</string>")?;
+    let raw = arr[s_start..s_start + s_end].trim();
+    (!raw.is_empty()).then(|| xml_unescape(raw))
+}
+
+fn write_plist_atomically(plist_path: &std::path::Path, plist: &str) -> Result<(), String> {
     if let Some(parent) = plist_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create LaunchAgents dir: {e}"))?;
     }
-    let plist = format!(
+    let tmp_path = plist_path.with_extension("plist.tmp");
+    fs::write(&tmp_path, plist).map_err(|e| format!("write launch agent: {e}"))?;
+    fs::rename(&tmp_path, plist_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("install launch agent: {e}")
+    })
+}
+
+fn ensure_launch_agent_has_malloc_env_at(
+    plist_path: &std::path::Path,
+    fallback_exe: &str,
+) -> Result<bool, String> {
+    if !plist_path.is_file() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(plist_path).map_err(|e| format!("read launch agent: {e}"))?;
+    if plist_has_malloc_large_cache_zero(&existing) {
+        return Ok(false);
+    }
+    let exe_path = extract_program_argument(&existing).unwrap_or_else(|| fallback_exe.to_string());
+    let updated = render_launch_agent_plist(&exe_path);
+    write_plist_atomically(plist_path, &updated)?;
+    Ok(true)
+}
+
+fn ensure_launch_agent_env() -> Result<bool, String> {
+    let plist_path = launch_agent_plist_path();
+    if !plist_path.is_file() {
+        return Ok(false);
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("resolve executable: {e}"))?;
+    ensure_launch_agent_has_malloc_env_at(&plist_path, &exe.to_string_lossy())
+}
+
+fn render_launch_agent_plist(exe_path: &str) -> String {
+    let exe_escaped = xml_escape(exe_path);
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -93,6 +160,11 @@ fn set_launch_at_login(enabled: bool) -> Result<(), String> {
     <array>
         <string>{exe_escaped}</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>MallocLargeCache</key>
+        <string>0</string>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -100,13 +172,85 @@ fn set_launch_at_login(enabled: bool) -> Result<(), String> {
 </dict>
 </plist>
 "#
-    );
-    let tmp_path = plist_path.with_extension("plist.tmp");
-    fs::write(&tmp_path, plist).map_err(|e| format!("write launch agent: {e}"))?;
-    fs::rename(&tmp_path, &plist_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("install launch agent: {e}")
-    })
+    )
+}
+
+fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+    let plist_path = launch_agent_plist_path();
+    if !enabled {
+        return match fs::remove_file(&plist_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("remove launch agent: {e}")),
+        };
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("resolve executable: {e}"))?;
+    let plist = render_launch_agent_plist(&exe.to_string_lossy());
+    write_plist_atomically(&plist_path, &plist)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopEvent {
+    PushToTalkRelease,
+    HandsFreeStop,
+    SilenceAutoStop { session_id: u64 },
+    MaxLengthStop { session_id: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StopDecision {
+    reset_hotkey: bool,
+    press_enter: bool,
+    reason: &'static str,
+}
+
+/// Pure stop transition shared by hotkey releases, silence auto-stop, and the 120 s cap.
+/// Clears `recording` and `hands_free` immediately so a later key release never finishes twice.
+fn decide_stop(
+    active_session_id: Option<u64>,
+    recording: &mut bool,
+    hands_free: &mut bool,
+    auto_enter_on_silence: bool,
+    event: StopEvent,
+) -> Option<StopDecision> {
+    if !*recording {
+        return None;
+    }
+    let decision = match event {
+        StopEvent::PushToTalkRelease => StopDecision {
+            reset_hotkey: false,
+            press_enter: false,
+            reason: "ptt_release",
+        },
+        StopEvent::HandsFreeStop => StopDecision {
+            reset_hotkey: false,
+            press_enter: false,
+            reason: "manual_stop",
+        },
+        StopEvent::SilenceAutoStop { session_id } => {
+            if active_session_id != Some(session_id) || !*hands_free {
+                return None;
+            }
+            StopDecision {
+                reset_hotkey: true,
+                press_enter: auto_enter_on_silence,
+                reason: "silence",
+            }
+        }
+        StopEvent::MaxLengthStop { session_id } => {
+            if active_session_id != Some(session_id) {
+                return None;
+            }
+            StopDecision {
+                reset_hotkey: true,
+                press_enter: false,
+                reason: "max_length",
+            }
+        }
+    };
+    *recording = false;
+    *hands_free = false;
+    Some(decision)
 }
 
 #[derive(Debug)]
@@ -956,10 +1100,10 @@ impl AppState {
                     }
                 }
                 HotkeyAction::StopPushToTalk => {
-                    self.stop_dictation(false, "ptt_release");
+                    self.apply_stop_event(StopEvent::PushToTalkRelease);
                 }
                 HotkeyAction::StopHandsFree => {
-                    self.stop_dictation(false, "manual_stop");
+                    self.apply_stop_event(StopEvent::HandsFreeStop);
                 }
                 HotkeyAction::Cancel => self.cancel_dictation(),
             },
@@ -1001,16 +1145,10 @@ impl AppState {
                     }
                 }
                 AsrEvent::SilenceAutoStop { session_id } => {
-                    // Never auto-stop while the user is actively holding Right Option (push-to-talk).
-                    if self.active_session_id == Some(session_id)
-                        && self.recording
-                        && self.hands_free
-                    {
-                        if let Some(hk) = &self.hotkey {
-                            hk.reset_state();
-                        }
-                        self.stop_dictation(self.config.auto_enter_on_silence, "silence");
-                    }
+                    self.apply_stop_event(StopEvent::SilenceAutoStop { session_id });
+                }
+                AsrEvent::MaxLengthStop { session_id } => {
+                    self.apply_stop_event(StopEvent::MaxLengthStop { session_id });
                 }
                 AsrEvent::Final {
                     session_id,
@@ -1327,17 +1465,28 @@ impl AppState {
         self.hands_free = false;
     }
 
-    fn stop_dictation(&mut self, press_enter: bool, reason: &'static str) {
-        if !self.recording {
+    fn apply_stop_event(&mut self, event: StopEvent) {
+        let Some(decision) = decide_stop(
+            self.active_session_id,
+            &mut self.recording,
+            &mut self.hands_free,
+            self.config.auto_enter_on_silence,
+            event,
+        ) else {
             return;
+        };
+        if decision.reset_hotkey
+            && let Some(hk) = &self.hotkey
+        {
+            hk.reset_state();
         }
         self.stop_audio_pipeline();
         if let Some(session_id) = self.active_session_id {
             if let Some(asr) = &self.asr {
                 asr.send(AsrCommand::FinishSession {
                     session_id,
-                    press_enter,
-                    reason,
+                    press_enter: decision.press_enter,
+                    reason: decision.reason,
                 });
             }
         } else {
@@ -1952,6 +2101,9 @@ pub fn run() {
     // Spawn the ASR worker and expose its cloneable sender so the audio pump thread
     // pushes PCM batches directly with zero extra hops.
     let _ = ensure_dictionary_file();
+    if let Err(err) = ensure_launch_agent_env() {
+        eprintln!("[hush-login] {err}");
+    }
     let mut config = load_config();
     let asr = AsrWorker::spawn(|ev| enqueue_ui_event(UiEvent::Asr(ev)));
     let _ = ASR_CMD_TX.set(asr.sender());
@@ -2031,4 +2183,257 @@ pub fn run() {
     });
 
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hotkey::HotkeyStateMachine;
+    use std::time::Instant;
+
+    #[test]
+    fn launch_agent_plist_sets_malloc_large_cache_zero() {
+        let plist = render_launch_agent_plist("/Applications/Hush & Co.app/Contents/MacOS/hush");
+        assert!(plist.contains("<string>com.saikumargudelly.hush</string>"));
+        assert!(
+            plist.contains("<string>/Applications/Hush &amp; Co.app/Contents/MacOS/hush</string>")
+        );
+        assert!(plist.contains("<key>EnvironmentVariables</key>"));
+        assert!(plist.contains("<key>MallocLargeCache</key>"));
+        assert!(plist.contains("<string>0</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
+        assert!(plist.contains("<key>KeepAlive</key>\n    <false/>"));
+    }
+
+    #[test]
+    fn ensure_launch_agent_upgrades_legacy_plist_and_skips_current() {
+        let tmp = std::env::temp_dir().join(format!("hush-plist-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let plist_path = tmp.join("com.saikumargudelly.hush.plist");
+
+        // Absent plist is untouched (Launch at Login disabled).
+        assert!(
+            !ensure_launch_agent_has_malloc_env_at(&plist_path, "/Applications/Hush.app/hush")
+                .unwrap()
+        );
+        assert!(!plist_path.exists());
+
+        // Legacy plist without EnvironmentVariables is rewritten while preserving ProgramArguments.
+        let legacy = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.saikumargudelly.hush</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/Hush &amp; Dev.app/Contents/MacOS/hush</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#;
+        fs::write(&plist_path, legacy).unwrap();
+        assert!(ensure_launch_agent_has_malloc_env_at(&plist_path, "/other/path/hush").unwrap());
+        let upgraded = fs::read_to_string(&plist_path).unwrap();
+        assert!(plist_has_malloc_large_cache_zero(&upgraded));
+        assert!(
+            upgraded
+                .contains("<string>/Applications/Hush &amp; Dev.app/Contents/MacOS/hush</string>")
+        );
+
+        // Already up-to-date plist is not rewritten.
+        assert!(!ensure_launch_agent_has_malloc_env_at(&plist_path, "/other/path/hush").unwrap());
+
+        // Plist with wrong value or decoy <string>0</string> outside EnvironmentVariables is upgraded.
+        let wrong_val = upgraded.replace("<string>0</string>", "<string>1</string>");
+        fs::write(&plist_path, wrong_val).unwrap();
+        assert!(ensure_launch_agent_has_malloc_env_at(&plist_path, "/other/path/hush").unwrap());
+        assert!(plist_has_malloc_large_cache_zero(
+            &fs::read_to_string(&plist_path).unwrap()
+        ));
+
+        let decoy = format!("{legacy}<string>0</string>\n");
+        fs::write(&plist_path, decoy).unwrap();
+        assert!(!plist_has_malloc_large_cache_zero(
+            &fs::read_to_string(&plist_path).unwrap()
+        ));
+        assert!(ensure_launch_agent_has_malloc_env_at(&plist_path, "/other/path/hush").unwrap());
+        assert!(plist_has_malloc_large_cache_zero(
+            &fs::read_to_string(&plist_path).unwrap()
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn max_length_stop_in_hands_free_never_presses_enter_and_ignores_later_stop() {
+        let mut recording = true;
+        let mut hands_free = true;
+
+        assert_eq!(
+            decide_stop(
+                Some(11),
+                &mut recording,
+                &mut hands_free,
+                true,
+                StopEvent::MaxLengthStop { session_id: 11 },
+            ),
+            Some(StopDecision {
+                reset_hotkey: true,
+                press_enter: false,
+                reason: "max_length",
+            })
+        );
+        assert!(!recording);
+        assert!(!hands_free);
+        assert_eq!(
+            decide_stop(
+                Some(11),
+                &mut recording,
+                &mut hands_free,
+                true,
+                StopEvent::HandsFreeStop,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn max_length_stop_in_push_to_talk_stops_once_never_presses_enter_and_resets_hotkey() {
+        let mut sm = HotkeyStateMachine::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            sm.on_right_option_down(t0),
+            Some(HotkeyAction::StartPushToTalk)
+        );
+        let mut recording = true;
+        let mut hands_free = false;
+
+        // Cap hits while Right Option is still held.
+        let decision = decide_stop(
+            Some(5),
+            &mut recording,
+            &mut hands_free,
+            true,
+            StopEvent::MaxLengthStop { session_id: 5 },
+        );
+        assert_eq!(
+            decision,
+            Some(StopDecision {
+                reset_hotkey: true,
+                press_enter: false,
+                reason: "max_length",
+            })
+        );
+        if decision.is_some_and(|d| d.reset_hotkey) {
+            sm.reset();
+        }
+        assert!(!recording);
+
+        // Releasing Right Option later must neither emit StopPushToTalk nor finish twice.
+        assert_eq!(sm.on_right_option_up(t0 + Duration::from_secs(125)), None);
+        assert_eq!(
+            decide_stop(
+                Some(5),
+                &mut recording,
+                &mut hands_free,
+                true,
+                StopEvent::PushToTalkRelease,
+            ),
+            None
+        );
+
+        // Next press starts a fresh dictation session cleanly.
+        assert_eq!(
+            sm.on_right_option_down(t0 + Duration::from_secs(126)),
+            Some(HotkeyAction::StartPushToTalk)
+        );
+    }
+
+    #[test]
+    fn silence_auto_stop_respects_mode_stale_ids_and_release_race() {
+        // Push-to-talk ignores SilenceAutoStop.
+        let mut recording = true;
+        let mut hands_free = false;
+        assert_eq!(
+            decide_stop(
+                Some(9),
+                &mut recording,
+                &mut hands_free,
+                true,
+                StopEvent::SilenceAutoStop { session_id: 9 },
+            ),
+            None
+        );
+        assert!(recording);
+
+        // Release racing ahead of MaxLengthStop prevents a second finish.
+        assert_eq!(
+            decide_stop(
+                Some(9),
+                &mut recording,
+                &mut hands_free,
+                true,
+                StopEvent::PushToTalkRelease,
+            ),
+            Some(StopDecision {
+                reset_hotkey: false,
+                press_enter: false,
+                reason: "ptt_release",
+            })
+        );
+        assert_eq!(
+            decide_stop(
+                Some(9),
+                &mut recording,
+                &mut hands_free,
+                true,
+                StopEvent::MaxLengthStop { session_id: 9 },
+            ),
+            None
+        );
+
+        // Hands-free honors auto_enter_on_silence on SilenceAutoStop, and ignores stale session IDs.
+        let mut recording = true;
+        let mut hands_free = true;
+        assert_eq!(
+            decide_stop(
+                Some(12),
+                &mut recording,
+                &mut hands_free,
+                true,
+                StopEvent::MaxLengthStop { session_id: 11 },
+            ),
+            None
+        );
+        assert_eq!(
+            decide_stop(
+                Some(12),
+                &mut recording,
+                &mut hands_free,
+                true,
+                StopEvent::SilenceAutoStop { session_id: 11 },
+            ),
+            None
+        );
+        assert_eq!(
+            decide_stop(
+                Some(12),
+                &mut recording,
+                &mut hands_free,
+                true,
+                StopEvent::SilenceAutoStop { session_id: 12 },
+            ),
+            Some(StopDecision {
+                reset_hotkey: true,
+                press_enter: true,
+                reason: "silence",
+            })
+        );
+    }
 }

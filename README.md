@@ -7,14 +7,14 @@ Hold **Right Option (`⌥`)** to dictate, release to transcribe and type into th
 ## Key Features
 
 - **Two-pass `tinyasr 0.1.0` pipeline**: Streams at `beam = 2` (`LIVE_BEAM = 2`) during speech for activity tracking and fallback, then runs a full-context `beam = 4` (`FINAL_BEAM = 4`) pass on stop with performance-core thread clamping (`hw.perflevel0.physicalcpu` clamped to `1..=4`).
-- **Silero VAD end-of-turn**: Standalone `silero_vad.onnx` hysteresis tracker (`0.5` on / `0.35` off, 32 ms frames) arms after `320 ms` of speech and auto-stops hands-free dictation after `2.2 s` of silence, optionally pressing `Return`.
+- **Silero VAD end-of-turn**: Standalone `silero_vad.onnx` hysteresis tracker (`0.5` on / `0.35` off, 32 ms frames) arms after `320 ms` of speech and auto-stops hands-free dictation after `2.2 s` of silence (optionally pressing `Return`). A separate `120 s` hard recording cap (`AsrEvent::MaxLengthStop`) finishes both push-to-talk and hands-free sessions cleanly without ever pressing `Return`.
 - **94 languages on demand**: Downloads only selected `.tzf.gz` packs from `TelegramMessenger/TinyASR` (37 deduplicated archives) plus `silero_vad.onnx.gz`. Only one pack is kept loaded in RAM at a time.
 - **Tier 1 offline romanization**: Rule-based transliteration (`src/romanize.rs`) to Latin script for Indic/Brahmic (10 Unicode blocks including Telugu/Tenglish and Hindi/Hinglish), Cyrillic, Greek, Georgian, Armenian, Korean Hangul, Japanese Kana, and Ethiopic/Amharic. Togglable from the menu bar.
-- **Safe text injection & typing speeds**: Final-only typing via `CGEvent` Unicode events with live-adjustable `Fast` / `Natural` / `Slow` adaptive presets, `+6 ms`/char pacing for Electron/browser apps, transient `NSPasteboard` + `Cmd+V` fallback at `>= 120` chars (restored after `200 ms`), and mid-utterance focus-loss abort that copies the full transcript to the clipboard.
+- **Safe text injection & typing speeds**: Final-only typing via `CGEvent` Unicode events with live-adjustable `Fast` / `Natural` (default) / `Slow` adaptive presets, `+6 ms`/char pacing for Electron/browser apps, transient `NSPasteboard` + `Cmd+V` fallback at `>= 120` chars (restored after `200 ms`), and mid-utterance focus-loss abort that copies the full transcript to the clipboard.
 - **Smart leading space & spoken commands**: Inserts a leading space when dictating after non-whitespace text (except after `( [ { " '` and in terminals/IDEs). Supports `new line` (`\n`) and `new paragraph` (`\n\n`), emitted as `Shift+Return` in chat apps.
 - **Personal dictionary & cleanup**: Precompiled `AhoCorasick` filler/stutter removal, inline punctuation spacing, `[replacements]`, and `RegexSet`-gated `[[regex]]` rules in `dictionary.toml`. Strips trailing periods from single-sentence messages in chat apps.
 - **Zero-idle-cost menu-bar shell**: `LSUIElement` app with a `38×22 pt` caret-tracked waveform pill. The CoreAudio stream is opened only while recording; the 60 fps `NSTimer` is invalidated immediately when idle.
-- **Launch at Login**: Menu toggle that atomically writes `~/Library/LaunchAgents/com.saikumargudelly.hush.plist`.
+- **Launch at Login**: Menu toggle that atomically writes `~/Library/LaunchAgents/com.saikumargudelly.hush.plist` with `MallocLargeCache=0` (and upgrades legacy plists missing it at startup).
 
 ## Resource Footprint & Benchmarks
 
@@ -26,7 +26,7 @@ Measured on macOS 27.3.1 (Apple M2, 4 P-cores), release profile (`opt-level = 3`
 | Idle CPU usage | `0.0%` | `ps -o %cpu -p <pid>` (live) |
 | Cold idle `phys_footprint` (`MallocLargeCache=0`) | `~70.6 MB` (`68 MB` live / `69 MB` peak, `63.0 MiB` RSS) | Controlled probe / `footprint <pid>` |
 | Memory leaks (controlled probe) | `0` | `leaks` |
-| Unit tests | `37 passed` (`0.01 s`, no hardware or models needed) | `cargo test` |
+| Unit tests | `45 passed` (`0.01 s`, no hardware or models needed) | `cargo test` |
 
 ## Install & Build
 
@@ -54,7 +54,10 @@ On first launch with no models installed, the language picker opens automaticall
   ```bash
   MallocLargeCache=0 ./dist/Hush.app/Contents/MacOS/hush
   ```
-- **Diagnostic output (`stderr`)**: Per-utterance stage traces (`[hush #<id> ...]`) and timing summaries (`[hush-timing] ...`) are currently emitted to `stderr` unconditionally—there is no `HUSH_DIAG=1` env var gate wired in `src/` yet. Redirect `stderr` if you want to capture logs (see [docs/OPERATIONS.md](docs/OPERATIONS.md)).
+- **Diagnostic output (`HUSH_DIAG=1`)**: Per-utterance stage traces (`[hush #<id> ...]`) and timing summaries (`[hush-timing] ...`) are silent by default. Set `HUSH_DIAG=1` to emit them to `stderr` (see [docs/OPERATIONS.md](docs/OPERATIONS.md)):
+  ```bash
+  HUSH_DIAG=1 MallocLargeCache=0 ./dist/Hush.app/Contents/MacOS/hush
+  ```
 
 ## Permissions & Code Signing
 

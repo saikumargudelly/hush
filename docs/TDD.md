@@ -9,15 +9,15 @@ Hush is a single-binary native macOS application (`src/main.rs`) composed of 10 
 | Module | Lines | Responsibility |
 | :--- | ---: | :--- |
 | `src/main.rs` | 102 | Entry point; dispatches `--list-langs`, `--download`, `--cli-transcribe`, or `hud::run()`. |
-| `src/hud.rs` | 2,034 | `NSApplication` accessory shell, `NSStatusItem` menu, `ActionHandler` Obj-C class, caret-tracked `NSPanel` (`HudBackgroundView`, `WaveformView`), Language Manager window (`FlippedView`), `AppState`, GCD event queue, LaunchAgent plist writer, `hush-audio-pump` thread. |
+| `src/hud.rs` | 2,439 | `NSApplication` accessory shell, `NSStatusItem` menu, `ActionHandler` Obj-C class, caret-tracked `NSPanel` (`HudBackgroundView`, `WaveformView`), Language Manager window (`FlippedView`), `AppState`, `decide_stop`, GCD event queue, LaunchAgent plist writer & startup upgrade (`MallocLargeCache=0`), `hush-audio-pump` thread. |
 | `src/hotkey.rs` | 547 | Pure `HotkeyStateMachine`, global `CGEventTap` listener thread (`hush-hotkey`), `40 ms` timeout watchdog (`hush-hotkey-timer`), `AXIsProcessTrusted` helpers. |
 | `src/audio.rs` | 339 | `cpal` CoreAudio input stream opened only during recording; lock-free `ringbuf::HeapRb<i16>` (8 s headroom) with zero-allocation downmix and fractional linear resampler (`ResamplerState`). |
-| `src/asr.rs` | 997 | `AsrWorker` (`hush-asr`), `MappedFile` read-only `mmap` loader, `tinyasr` two-pass integration (`LIVE_BEAM = 2`, `FINAL_BEAM = 4`), standalone Silero VAD `SilenceTracker`, `hw.perflevel0.physicalcpu` thread clamping, `malloc_zone_pressure_relief`. |
+| `src/asr.rs` | 1,104 | `AsrWorker` (`hush-asr`), `MappedFile` read-only `mmap` loader, `tinyasr` two-pass integration (`LIVE_BEAM = 2`, `FINAL_BEAM = 4`), `MAX_UTTERANCE_SECS = 120` PCM cap (`AsrEvent::MaxLengthStop`), standalone Silero VAD `SilenceTracker`, `hw.perflevel0.physicalcpu` thread clamping, `malloc_zone_pressure_relief`. |
 | `src/inject.rs` | 1,472 | `TypeWorker` (`hush-typer`), `TypeBackend` trait (real + `FakeBackend` for tests), `CGEvent` Unicode/Backspace/`Return`/`Cmd+V` posting, transient `NSPasteboard` snapshot/restore (`hush-pb-restore`), AX caret rect and smart leading space helpers. |
 | `src/postprocess.rs` | 870 | `PostProcessor` compiling `dictionary.toml` into `AhoCorasick` (`LeftmostLongest`) + `RegexSet`, inline filler/stutter/space/punctuation cleanup, spoken newline commands, chat/IDE/terminal bundle classification, trailing period stripping. |
 | `src/romanize.rs` | 1,375 | Pure rule-based Tier 1 transliteration across 17 script groups (10 Indic/Brahmic Unicode blocks + 7 other scripts). |
-| `src/models_manifest.rs` | 1,389 | Static catalog of 94 `LanguageEntry` items across 37 `.tzf.gz` archives + `silero_vad.onnx.gz`, pack deduplication, `ureq` + `flate2` atomic downloader, `AppConfig` & `TypingSpeed` TOML persistence. |
-| `src/diag.rs` | 63 | `UtteranceTrace`: lightweight monotonic-clock stderr tracer emitting per-utterance stage events. |
+| `src/models_manifest.rs` | 1,386 | Static catalog of 94 `LanguageEntry` items across 37 `.tzf.gz` archives + `silero_vad.onnx.gz`, pack deduplication, `ureq` + `flate2` atomic downloader, `AppConfig` & `TypingSpeed` TOML persistence. |
+| `src/diag.rs` | 103 | `UtteranceTrace`: lightweight monotonic-clock `stderr` tracer gated behind `HUSH_DIAG=1` (`OnceLock<bool>`). |
 
 ## Thread Topology & Message Flow
 
@@ -48,7 +48,7 @@ flowchart LR
 2. **Same-pack reuse**: Switching between languages inside the same `.tzf` pack (e.g., `ta` ↔ `te` ↔ `kn` ↔ `ml` inside `ta-te-kn-ml.tzf`) reuses the warm `LoadedModel` without reloading. Switching packs explicitly drops the old `LoadedModel` before loading the new one.
 3. **Drop-order safety**: `ActiveSession` holds a `'static` reference derived from `Box<LoadedModel>` (`unsafe` pointer cast in `AsrCommand::StartSession`). Safety is maintained by always clearing `active_session = None` before replacing or dropping `loaded` (in `LoadLanguage`, `Unload`, `FinishSession`, `CancelSession`, `Shutdown`, and worker exit).
 4. **Thread clamping**: `recommended_perf_threads()` queries macOS `sysctlbyname("hw.perflevel0.physicalcpu")` and clamps to `1..=4` (falling back to `available_parallelism().clamp(1, 4)` or `2`), then calls `models.set_threads(threads)`. This keeps decoding on Apple Silicon performance cores and avoids efficiency-core contention.
-5. **Pass 1 (`LIVE_BEAM = 2`)**: Streams during recording. `Event::Commit` and `Event::Partial` refresh `SilenceTracker::note_activity()` and accumulate `committed_raw` for fallback only—no text is injected mid-utterance.
+5. **Pass 1 (`LIVE_BEAM = 2`) & PCM cap**: Streams during recording while appending samples via `append_capped_pcm` up to `MAX_UTTERANCE_SAMPLES` (`120 s` = `1_920_000` `f32` samples, ~7.7 MB). `Event::Commit` and `Event::Partial` refresh `SilenceTracker::note_activity()` and accumulate `committed_raw` for fallback only—no text is injected mid-utterance. When the cap is reached, `cap_triggered` flips to `true`, further queued PCM chunks are ignored, Silero VAD is skipped, `vad_end("max_length")` is traced (when `HUSH_DIAG=1`), and `resolve_auto_stop_event` emits `AsrEvent::MaxLengthStop { session_id }` once. `FinishSession` also forces `press_enter = press_enter && reason != "max_length"` as defense in depth.
 6. **Pass 2 (`FINAL_BEAM = 4`)**: `DEFAULT_BEAM` (`4`) runs once on stop via `Transcription::new(models, &utterance_pcm, &[lang], FINAL_BEAM)`. It uses `tinyasr`'s internal Silero VAD and `0.8 s` tail padding rather than RMS clipping. If pass 2 returns empty, `sess.session.finish()` is drained and appended to `committed_raw`. (CLI mode `--cli-transcribe` calls `transcribe_buffer_trimmed` with RMS threshold `0.01`, 40 ms window, 120 ms pad.)
 7. **Standalone Silero VAD**: `load_vad_from_dir` instantiates a separate `tinyasr::Vad` from `silero_vad.onnx` so `SilenceTracker` runs 512-sample (32 ms) frames with hysteresis (`VAD_ON_THRESHOLD = 0.5`, `VAD_OFF_THRESHOLD = 0.35`), `MIN_SPEECH_SAMPLES = 5,120` (320 ms), and `AUTO_STOP_SILENCE_SAMPLES = 35,200` (2.2 s).
 
@@ -66,16 +66,17 @@ flowchart LR
 
 1. **Read-only `mmap` model loading**: `MappedFile` maps `.tzf` and `silero_vad.onnx` with `PROT_READ | MAP_PRIVATE` during `Models::load` / `Vad::from_onnx` and calls `munmap` immediately afterward, preventing ~39 MB of transient `Malloc Large` dirty buffers.
 2. **Zone pressure relief**: `release_unused_heap_pages()` calls `malloc_zone_pressure_relief(NULL, 0)` after pack loading, VAD loading, `Unload`, `FinishSession`, and `CancelSession`.
-3. **`LSEnvironment.MallocLargeCache = "0"`**: Declared in `Info.plist` so macOS `libmalloc` stops retaining freed large allocations in cache under LaunchServices launches.
-4. **Release profile**: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true` produces a `5.8 MB` (`6,038,512 B`) arm64 Mach-O bundle.
-5. **Single warm pack + zero idle timers**: Only one `.tzf` pack is resident; `utterance_pcm` and `Session` are dropped right after pass 2; `waveform_timer` is invalidated on hide.
-6. **Measured footprint**: `68 MB` live `phys_footprint` (`69 MB` peak, `63.0 MiB` RSS) and `~70.6 MB` cold-idle controlled probe with `MallocLargeCache=0`, `0.0%` idle CPU, `0` leaks.
+3. **`MallocLargeCache = "0"`**: Set via `LSEnvironment` in `Info.plist` (LaunchServices launches) and `EnvironmentVariables` in the generated LaunchAgent plist (Launch at Login) so macOS `libmalloc` stops retaining freed large allocations in cache.
+4. **Bounded utterance buffer**: `ActiveSession::utterance_pcm` is capped at `MAX_UTTERANCE_SECS = 120` (~7.7 MB `f32`) to prevent runaway hands-free sessions from growing heap unbounded.
+5. **Release profile**: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true` produces a `5.8 MB` (`6,038,512 B`) arm64 Mach-O bundle.
+6. **Single warm pack + zero idle timers**: Only one `.tzf` pack is resident; `utterance_pcm` and `Session` are dropped right after pass 2; `waveform_timer` is invalidated on hide.
+7. **Measured footprint**: `68 MB` live `phys_footprint` (`69 MB` peak, `63.0 MiB` RSS) and `~70.6 MB` cold-idle controlled probe with `MallocLargeCache=0`, `0.0%` idle CPU, `0` leaks.
 
 ## Security & Privacy Model
 
 - **Zero audio/text egress**: `ureq` (`rustls`, gzip, connect timeout `15 s`, body timeout `300 s`) is invoked strictly inside `download_selected_languages_to` against `https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/`.
 - **Atomic file writes**: Downloaded archives gunzip into `<local_file>.tmp`, rename atomically into `<local_file>`, and remove `.gz` unconditionally. LaunchAgent plist writes to `*.plist.tmp` and renames atomically with XML-escaped executable path.
 - **Transient pasteboard isolation**: Paste fallback tags entries with `org.nspasteboard.TransientType` so clipboard managers ignore them, and restores all original pasteboard UTIs/bytes after `200 ms` only if `pb.changeCount()` still matches.
-- **No persistence of dictation history**: `recent_dictations` keeps at most 5 entries in memory only. Note: diagnostic `stderr` logging currently includes transcript text (see [OPERATIONS.md](OPERATIONS.md)).
+- **No persistence of dictation history**: `recent_dictations` keeps at most 5 entries in memory only. Diagnostic `stderr` output (which includes transcript text) is disabled unless `HUSH_DIAG=1` is explicitly set (see [OPERATIONS.md](OPERATIONS.md)).
 - **Focus validation**: Every injection step verifies the frontmost `pid` matches the app captured at dictation start.
 - **Code signing**: `scripts/bundle.sh` supports `HUSH_SIGN_IDENTITY`, auto-detects `"Hush Dev"`, and falls back to ad-hoc `-`. No hardened runtime entitlements are declared; TCC enforces Microphone and Accessibility.

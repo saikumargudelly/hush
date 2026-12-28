@@ -27,7 +27,7 @@ Serialized by `src/models_manifest.rs` using `toml::to_string_pretty`. Missing f
 | `auto_enter_on_silence` | `bool` | `true` | Press `Return` after hands-free Silero VAD auto-stop when text is non-empty. |
 | `remove_fillers` | `bool` | `true` | Remove fillers, stutters, and normalize sentence-start capitalization (outside terminals/IDEs). |
 | `romanize_output` | `bool` | `true` | Enable Tier 1 Latin transliteration. Accepts legacy TOML alias `romanize_telugu`. |
-| `typing_speed` | `"fast" \| "natural" \| "slow"` | `"slow"` | Adaptive typing preset: `fast` `(16, 10, 5)` ms, `natural` `(32, 18, 9)` ms, `slow` `(50, 30, 16)` ms. |
+| `typing_speed` | `"fast" \| "natural" \| "slow"` | `"natural"` | Adaptive typing preset: `fast` `(16, 10, 5)` ms, `natural` `(32, 18, 9)` ms, `slow` `(50, 30, 16)` ms. |
 | `paste_fallback_chars` | `usize` | `120` | Final-emission char threshold for transient `Cmd+V` paste fallback (`0` disables). |
 
 Example:
@@ -38,7 +38,7 @@ installed_packs = ["en-ru-uk.tzf", "ta-te-kn-ml.tzf"]
 auto_enter_on_silence = true
 remove_fillers = true
 romanize_output = true
-typing_speed = "slow"
+typing_speed = "natural"
 paste_fallback_chars = 120
 ```
 
@@ -69,6 +69,11 @@ Path: `~/Library/LaunchAgents/com.saikumargudelly.hush.plist` (`LAUNCH_AGENT_LAB
     <array>
         <string>/Applications/Hush.app/Contents/MacOS/hush</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>MallocLargeCache</key>
+        <string>0</string>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -77,7 +82,7 @@ Path: `~/Library/LaunchAgents/com.saikumargudelly.hush.plist` (`LAUNCH_AGENT_LAB
 </plist>
 ```
 
-> **Note:** The generated plist does not include an `EnvironmentVariables` dictionary and invokes the Mach-O binary directly rather than `open -a Hush`, so `Info.plist`'s `LSEnvironment.MallocLargeCache = "0"` is not automatically injected on LaunchAgent login launches. See [OPERATIONS.md](OPERATIONS.md).
+> **Note:** `EnvironmentVariables.MallocLargeCache = "0"` ensures Launch at Login keeps the same low memory footprint as LaunchServices (`open`) launches. At startup, `ensure_launch_agent_env()` checks any existing plist and atomically rewrites it (preserving its `ProgramArguments` path) if `EnvironmentVariables.MallocLargeCache = "0"` is missing or has another value.
 
 ## 5. Hugging Face Language Pack Manifest
 
@@ -96,9 +101,13 @@ stateDiagram-v2
     state "ActiveSession (hush-asr)" as AS {
         [*] --> NoSession
         NoSession --> Streaming: StartSession (LIVE_BEAM=2)
-        Streaming --> Streaming: PushPcmI16 (append pcm, note_activity)
+        Streaming --> Streaming: PushPcmI16 (append pcm <= 120 s, note_activity)
+        Streaming --> CapTriggered: utterance_pcm >= 1920000 (emit MaxLengthStop)
+        CapTriggered --> CapTriggered: ignore queued PushPcmI16
+        CapTriggered --> Finalizing: FinishSession (FINAL_BEAM=4)
         Streaming --> Finalizing: FinishSession (FINAL_BEAM=4)
         Streaming --> NoSession: CancelSession / LoadLanguage / Unload
+        CapTriggered --> NoSession: CancelSession / LoadLanguage / Unload
         Finalizing --> NoSession: emit Final + drop pcm + malloc_zone_pressure_relief
     }
 
@@ -128,4 +137,4 @@ stateDiagram-v2
     }
 ```
 
-> **Note:** `SilenceTracker::Triggered` emits `AsrEvent::SilenceAutoStop`, which `AppState` only acts on when `self.hands_free == true`—it never auto-stops push-to-talk while Right Option is held.
+> **Note:** `SilenceTracker::Triggered` emits `AsrEvent::SilenceAutoStop`, which `decide_stop` only acts on when `hands_free == true`—it never auto-stops push-to-talk while Right Option is held. By contrast, `AsrEvent::MaxLengthStop` stops **both** push-to-talk and hands-free sessions immediately with `press_enter = false`, resets the hotkey state machine, and ignores any subsequent key release.
