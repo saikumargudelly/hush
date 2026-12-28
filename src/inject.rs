@@ -613,12 +613,7 @@ impl TypeWorker {
                                     break;
                                 }
                                 remaining -= 1;
-                                let rem_total = pending_bg
-                                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                                        Some(v.saturating_sub(1))
-                                    })
-                                    .unwrap_or(0)
-                                    .saturating_sub(1);
+                                let rem_total = saturating_sub_atomic(&pending_bg, 1);
                                 backend.sleep(char_delay_for_app(rem_total, slow_app));
                             }
                         }
@@ -752,11 +747,20 @@ fn pid_matches(backend: &impl TypeBackend, expected_pid: Option<i32>) -> bool {
     expected_pid.is_none_or(|exp| backend.frontmost_pid() == Some(exp))
 }
 
+fn saturating_sub_atomic(atomic: &AtomicUsize, count: usize) -> usize {
+    let mut current = atomic.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_sub(count);
+        match atomic.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 fn sub_pending(pending: &AtomicUsize, count: usize) {
     if count > 0 {
-        let _ = pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            Some(v.saturating_sub(count))
-        });
+        let _ = saturating_sub_atomic(pending, count);
     }
 }
 
