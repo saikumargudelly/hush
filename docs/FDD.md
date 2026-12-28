@@ -96,7 +96,7 @@ If `true` and the emitted text does not already start with whitespace, a single 
 `PostProcessor` (`src/postprocess.rs`) compiles `dictionary.toml` once at startup:
 
 1. **Pass 1 (`AhoCorasick`, `ascii_case_insensitive`, `LeftmostLongest`)**: Single scan over `[replacements]`, `fillers` (default `["um", "uh", "erm", "hmm"]`), and built-in spoken commands. Partial-word matches are rejected and advance by one Unicode scalar so inner valid words remain matchable.
-   - When `remove_fillers = true`: removes listed fillers (respecting `-` and `'` as word-adjacent chars, except `"um"` when `language_code`'s primary subtag is `de` or `pt`), removes consecutive case-insensitive duplicate words (stutters), and preserves sentence-start capitalization for the following word unless the target app is a terminal or IDE.
+   - When `remove_fillers = true`: removes listed fillers (respecting `-` and `'` as word-adjacent chars, except `"um"` when `language_code`'s primary subtag is `de` or `pt`), removes consecutive case-insensitive duplicate words (stutters) **only** for `en` and `en-*` (disabled when `language_code` is `None` or non-English; does not collapse across `,`, `;`, `:`, other non-space separators, or removed fillers; preserves `had`, `that`, `very`, `no`, `really`, `so`, `bye`), and preserves sentence-start capitalization for the following word unless the target app is a terminal or IDE.
    - Inline spacing cleanup collapses duplicate spaces and trims whitespace before `, . ? ! ; :`.
    - **Spoken commands** (always active even when `remove_fillers = false`):
      - `"new paragraph"` → `"\n\n"`

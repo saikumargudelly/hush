@@ -14,7 +14,7 @@ Hold **Right Option (`⌥`)** to dictate, release to transcribe and type into th
 - **Tier 1 offline romanization**: Rule-based transliteration (`src/romanize.rs`) to Latin script for Indic/Brahmic (10 Unicode blocks including Telugu/Tenglish and Hindi/Hinglish), Cyrillic, Greek, Georgian, Armenian, Korean Hangul, Japanese Kana, and Ethiopic/Amharic. Togglable from the menu bar.
 - **Safe text injection**: Final-only typing via `CGEvent` Unicode events with fixed adaptive pacing (`16 / 10 / 5 ms`, `+6 ms`/char for Electron/browser apps), layout-aware transient `NSPasteboard` + `Cmd+V` fallback at `>= 120` chars (resolved via validated `UCKeyTranslate` layout data, restored after `200 ms`), and mid-utterance focus-loss abort that copies the full transcript to the clipboard.
 - **Smart leading space & spoken commands**: Inserts a leading space when dictating after non-whitespace text (except after `( [ { " '` and in terminals/IDEs). Supports `new line` (`\n`) and `new paragraph` (`\n\n`), emitted as `Shift+Return` in chat apps.
-- **Personal dictionary & cleanup**: Precompiled `AhoCorasick` filler/stutter removal (preserving `"um"` in German/Portuguese), inline punctuation spacing, `[replacements]`, and `RegexSet`-gated `[[regex]]` rules in `dictionary.toml`. Strips trailing periods from single-sentence messages in chat apps.
+- **Personal dictionary & cleanup**: Precompiled `AhoCorasick` filler/stutter removal (preserving `"um"` in German/Portuguese; English-only stutter removal preserving `had`, `that`, `very`, `no`, `really`, `so`, `bye` and punctuation/filler boundaries), inline punctuation spacing, `[replacements]`, and `RegexSet`-gated `[[regex]]` rules in `dictionary.toml`. Strips trailing periods from single-sentence messages in chat apps.
 - **Zero-idle-cost menu-bar shell**: `LSUIElement` app with a `38×22 pt` caret-tracked waveform pill. The CoreAudio stream is opened only while recording; the 60 fps `NSTimer` is invalidated immediately when idle.
 - **Launch at Login**: Menu toggle that atomically writes `~/Library/LaunchAgents/com.saikumargudelly.hush.plist` with `MallocLargeCache=0` (and upgrades legacy plists missing it at startup).
 
@@ -28,7 +28,7 @@ Measured on macOS 27.3.1 (Apple M2, 4 P-cores), release profile (`opt-level = 3`
 | Idle CPU usage | `0.0%` | `ps -o %cpu -p <pid>` (live) |
 | Cold idle `phys_footprint` (`MallocLargeCache=0`) | `~70.6 MB` (`68 MB` live / `69 MB` peak, `63.0 MiB` RSS) | Controlled probe / `footprint <pid>` |
 | Memory leaks (controlled probe) | `0` | `leaks` |
-| Unit tests | `53 passed` (`0.01 s`, no hardware or models needed) | `cargo test` |
+| Unit tests | `55 passed` (`0.01 s`, no hardware or models needed) | `cargo test` |
 
 ## Install & Build
 

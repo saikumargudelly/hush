@@ -25,7 +25,7 @@ Serialized by `src/models_manifest.rs` using `toml::to_string_pretty`. Missing f
 | `active_language` | `Option<String>` | `None` | Active `LanguageEntry::code` (e.g. `"en"`, `"te"`, `"hi"`). |
 | `installed_packs` | `Vec<String>` | `[]` | Sorted list of installed `.tzf` filenames synced from `models/`. |
 | `auto_enter_on_silence` | `bool` | `true` | Press `Return` after hands-free Silero VAD auto-stop when text is non-empty. |
-| `remove_fillers` | `bool` | `true` | Remove fillers, stutters, and normalize sentence-start capitalization (outside terminals/IDEs). |
+| `remove_fillers` | `bool` | `true` | Remove fillers (`"um"` preserved for `de`/`pt`), English-only stutters (`en`/`en-*`, preserving `had`, `that`, `very`, `no`, `really`, `so`, `bye` and punctuation/filler boundaries), and normalize sentence-start capitalization (outside terminals/IDEs). |
 | `romanize_output` | `bool` | `true` | Enable Tier 1 Latin transliteration. Accepts legacy TOML alias `romanize_telugu`. |
 | `paste_fallback_chars` | `usize` | `120` | Final-emission char threshold for transient `Cmd+V` paste fallback (`0` disables). |
 

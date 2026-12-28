@@ -32,6 +32,7 @@ const STARTER_DICTIONARY: &str = r#"# Hush Personal Dictionary, Fillers & Regex 
 "#;
 
 const DEFAULT_FILLERS: &[&str] = &["um", "uh", "erm", "hmm"];
+const ENGLISH_ALLOWED_REPEATS: &[&str] = &["bye", "had", "no", "really", "so", "that", "very"];
 const SPOKEN_COMMANDS: &[(&str, &str)] = &[("new paragraph", "\n\n"), ("new line", "\n")];
 
 const CHAT_BUNDLE_IDS: &[&str] = &[
@@ -234,6 +235,8 @@ impl PostProcessor {
             return String::new();
         }
         let preserve_exact_casing = is_terminal_or_ide(opts.bundle_id.as_deref());
+        let remove_stutters =
+            opts.remove_fillers && is_english_language(opts.language_code.as_deref());
         self.scratch.clear();
         let mut cap_next = false;
         let mut after_filler = false;
@@ -254,7 +257,7 @@ impl PostProcessor {
                     push_unmatched(
                         &mut self.scratch,
                         &text[pos..next_pos],
-                        opts.remove_fillers,
+                        remove_stutters,
                         &mut cap_next,
                         &mut after_filler,
                         &mut prev_word_range,
@@ -267,7 +270,7 @@ impl PostProcessor {
                     push_unmatched(
                         &mut self.scratch,
                         &text[pos..start],
-                        opts.remove_fillers,
+                        remove_stutters,
                         &mut cap_next,
                         &mut after_filler,
                         &mut prev_word_range,
@@ -292,6 +295,7 @@ impl PostProcessor {
                             cap_next = true;
                         }
                         after_filler = true;
+                        prev_word_range = None;
                     }
                     RuleAction::Filler => {
                         push_unmatched(
@@ -335,7 +339,7 @@ impl PostProcessor {
                 push_unmatched(
                     &mut self.scratch,
                     &text[pos..],
-                    opts.remove_fillers,
+                    remove_stutters,
                     &mut cap_next,
                     &mut after_filler,
                     &mut prev_word_range,
@@ -345,7 +349,7 @@ impl PostProcessor {
             push_unmatched(
                 &mut self.scratch,
                 text,
-                opts.remove_fillers,
+                remove_stutters,
                 &mut cap_next,
                 &mut after_filler,
                 &mut prev_word_range,
@@ -449,6 +453,21 @@ fn is_word_boundary_ok(text: &str, start: usize, end: usize, is_filler: bool) ->
     !next_blocked
 }
 
+fn is_english_language(language_code: Option<&str>) -> bool {
+    language_code.is_some_and(|code| {
+        code.eq_ignore_ascii_case("en")
+            || code
+                .split_once('-')
+                .is_some_and(|(primary, _)| primary.eq_ignore_ascii_case("en"))
+    })
+}
+
+fn is_allowed_english_repeat(word: &str) -> bool {
+    ENGLISH_ALLOWED_REPEATS
+        .iter()
+        .any(|allowed| word.eq_ignore_ascii_case(allowed))
+}
+
 fn should_keep_filler(token: &str, language_code: Option<&str>) -> bool {
     token.eq_ignore_ascii_case("um")
         && language_code.is_some_and(|code| {
@@ -512,6 +531,7 @@ fn push_unmatched(
             let word = &slice[start..i];
             let is_stutter = remove_stutters
                 && (out.is_empty() || out.ends_with(' '))
+                && !is_allowed_english_repeat(word)
                 && prev_word_range.is_some_and(|(ps, pe)| eq_case_insensitive(&out[ps..pe], word));
             if is_stutter {
                 *after_filler = false;
@@ -553,16 +573,10 @@ fn push_unmatched(
             }
             *after_filler = false;
             out.push(ch);
-            if matches!(ch, '.' | '!' | '?') {
-                *prev_word_range = None;
-            }
+            *prev_word_range = None;
         } else {
-            if ch == '\n' {
-                *prev_word_range = None;
-                *cap_next = false;
-            } else {
-                *cap_next = false;
-            }
+            *prev_word_range = None;
+            *cap_next = false;
             *after_filler = false;
             out.push(ch);
         }
@@ -626,6 +640,7 @@ mod tests {
         let mut proc = PostProcessor::default();
         let opts = PostProcessOptions {
             remove_fillers: true,
+            language_code: Some("en".into()),
             ..Default::default()
         };
 
@@ -642,6 +657,155 @@ mod tests {
             "umbrella humming uh-oh datum"
         );
         assert_eq!(proc.process("um", &opts), "");
+    }
+
+    #[test]
+    fn stutter_removal_preserves_valid_english_repeats_and_boundaries() {
+        let mut proc = PostProcessor::default();
+        for lang in ["en", "en-US", "EN-gb"] {
+            let en = PostProcessOptions {
+                remove_fillers: true,
+                language_code: Some(lang.into()),
+                ..Default::default()
+            };
+            // True stutters still collapse.
+            assert_eq!(proc.process("the the answer", &en), "the answer");
+            assert_eq!(proc.process("I I I went home.", &en), "I went home.");
+
+            // Exact allowlist: had, that, very, no, really, so, bye.
+            assert_eq!(
+                proc.process("She had had enough.", &en),
+                "She had had enough."
+            );
+            assert_eq!(proc.process("Had had enough.", &en), "Had had enough.");
+            assert_eq!(
+                proc.process("I know that that works.", &en),
+                "I know that that works."
+            );
+            assert_eq!(
+                proc.process("It is very very good.", &en),
+                "It is very very good."
+            );
+            assert_eq!(proc.process("No no, wait.", &en), "No no, wait.");
+            assert_eq!(
+                proc.process("It is really really fast.", &en),
+                "It is really really fast."
+            );
+            assert_eq!(
+                proc.process("It was so so good.", &en),
+                "It was so so good."
+            );
+            assert_eq!(proc.process("Bye bye.", &en), "Bye bye.");
+
+            // Words outside the allowlist still collapse in English.
+            assert_eq!(proc.process("is is", &en), "is");
+            assert_eq!(proc.process("was was", &en), "was");
+            assert_eq!(proc.process("can can", &en), "can");
+            assert_eq!(proc.process("do do", &en), "do");
+            assert_eq!(proc.process("did did", &en), "did");
+            assert_eq!(proc.process("will will", &en), "will");
+            assert_eq!(proc.process("yes yes", &en), "yes");
+            assert_eq!(proc.process("far far", &en), "far");
+
+            // Punctuation, dashes, and removed fillers break stutter runs.
+            assert_eq!(proc.process("wait, wait", &en), "wait, wait");
+            assert_eq!(proc.process("note; note", &en), "note; note");
+            assert_eq!(proc.process("key: key", &en), "key: key");
+            assert_eq!(proc.process("wait — wait", &en), "wait — wait");
+            assert_eq!(proc.process("I, uh, I think", &en), "I, I think");
+            assert_eq!(proc.process("the uh the answer", &en), "the the answer");
+        }
+
+        // Disabled when language_code is None.
+        let none_lang = PostProcessOptions {
+            remove_fillers: true,
+            language_code: None,
+            ..Default::default()
+        };
+        assert_eq!(proc.process("the the answer", &none_lang), "the the answer");
+        assert_eq!(
+            proc.process("I I I went home.", &none_lang),
+            "I I I went home."
+        );
+        // Fillers still strip when language_code is None.
+        assert_eq!(proc.process("Um, the the.", &none_lang), "The the.");
+    }
+
+    #[test]
+    fn stutter_removal_preserves_non_english_reduplication() {
+        let mut proc = PostProcessor::default();
+
+        // Hindi reduplication (native script and romanized).
+        for lang in ["hi", "hi-Deva"] {
+            let native = PostProcessOptions {
+                remove_fillers: true,
+                romanize_output: false,
+                language_code: Some(lang.into()),
+                ..Default::default()
+            };
+            assert_eq!(proc.process("धीरे धीरे चल", &native), "धीरे धीरे चल");
+            assert_eq!(proc.process("बार बार", &native), "बार बार");
+            assert_eq!(proc.process("छोटे छोटे", &native), "छोटे छोटे");
+
+            let rom = PostProcessOptions {
+                romanize_output: true,
+                ..native
+            };
+            for phrase in ["धीरे धीरे चल", "बार बार", "छोटे छोटे"]
+            {
+                let out = proc.process(phrase, &rom);
+                let words: Vec<&str> = out.split_whitespace().collect();
+                assert_eq!(
+                    words[0], words[1],
+                    "expected reduplication preserved in {out}"
+                );
+            }
+        }
+
+        // Telugu reduplication (native script and romanized).
+        let te_native = PostProcessOptions {
+            remove_fillers: true,
+            romanize_output: false,
+            language_code: Some("te".into()),
+            ..Default::default()
+        };
+        assert_eq!(proc.process("చిన్న చిన్న", &te_native), "చిన్న చిన్న");
+        assert_eq!(proc.process("మెల్ల మెల్ల", &te_native), "మెల్ల మెల్ల");
+        assert_eq!(proc.process("కొత్త కొత్త", &te_native), "కొత్త కొత్త");
+
+        let te_rom = PostProcessOptions {
+            romanize_output: true,
+            ..te_native
+        };
+        for phrase in ["చిన్న చిన్న", "మెల్ల మెల్ల", "కొత్త కొత్త"]
+        {
+            let out = proc.process(phrase, &te_rom);
+            let words: Vec<&str> = out.split_whitespace().collect();
+            assert_eq!(
+                words[0], words[1],
+                "expected reduplication preserved in {out}"
+            );
+        }
+
+        // German and French valid repeats.
+        let de = PostProcessOptions {
+            remove_fillers: true,
+            language_code: Some("de".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            proc.process("die Frau, die die Tür öffnet", &de),
+            "die Frau, die die Tür öffnet"
+        );
+        let fr = PostProcessOptions {
+            remove_fillers: true,
+            language_code: Some("fr".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            proc.process("nous nous sommes vus", &fr),
+            "nous nous sommes vus"
+        );
     }
 
     #[test]

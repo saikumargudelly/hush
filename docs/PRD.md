@@ -74,7 +74,7 @@ Hush provides fast, local-only, menu-bar dictation that stays completely idle wh
 | Idle CPU | `0.0%` | Timers invalidated & mic dropped when idle |
 | Idle `phys_footprint` | `< 100 MB` (`~70.6 MB` cold idle probe, `68 MB` live) | Requires `MallocLargeCache=0` |
 | Leaks | `0` in controlled probe | `autoreleasepool` on background Obj-C paths |
-| Testability | Pure unit tests without mic/AX/models | `53 passed` in `0.01 s` |
+| Testability | Pure unit tests without mic/AX/models | `55 passed` in `0.01 s` |
 
 ## Future Backlog
 

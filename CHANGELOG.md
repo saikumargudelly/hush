@@ -11,6 +11,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and vers
 - Pinned `TelegramMessenger/TinyASR` Hugging Face commit (`7a22af6ecb5b28aab96afb92be6b528b079a4d7d`) and streaming `CommonCrypto` SHA-256 verification for all 37 `.tzf.gz` archives and `silero_vad.onnx.gz` before decompression (leaving any existing installed pack untouched on mismatch).
 
 ### Changed
+- Hardened stutter removal: enabled only for `en` and `en-*` (disabled when `language_code` is `None` or non-English, preserving Hindi/Telugu reduplication and German/French repeats), stops collapsing across punctuation (`,`, `;`, `:`, dashes, etc.) and removed fillers, and preserves valid English repeats (`had`, `that`, `very`, `no`, `really`, `so`, `bye`).
 - Modifier-aware `Escape` cancellation: `Shift+Escape`, `Control+Escape`, and `Command+Escape` now pass through to the focused app without cancelling active dictation (`Option+Escape` remains allowed during push-to-talk).
 - Gated `UtteranceTrace` (`src/diag.rs`) and `[hush-timing]` (`src/asr.rs`) `stderr` output behind `HUSH_DIAG=1` (silent by default).
 - Fixed `CGEvent` character pacing at `16 / 10 / 5 ms` (previously the `fast` preset), retaining the `+6 ms`/char Electron/browser bump.
