@@ -14,8 +14,8 @@ Hold **Right Option (`⌥`)** to dictate, release to transcribe and type into th
 - **Tier 1 offline romanization**: Rule-based transliteration (`src/romanize.rs`) to Latin script for Indic/Brahmic (10 Unicode blocks including Telugu/Tenglish and Hindi/Hinglish), Cyrillic, Greek, Georgian, Armenian, Korean Hangul, Japanese Kana, and Ethiopic/Amharic. Togglable from the menu bar.
 - **Safe text injection**: Final-only typing via `CGEvent` Unicode events with fixed adaptive pacing (`16 / 10 / 5 ms`, `+6 ms`/char for Electron/browser apps), layout-aware transient `NSPasteboard` + `Cmd+V` fallback at `>= 120` chars (resolved via validated `UCKeyTranslate` layout data, restored after `200 ms`), and mid-utterance focus-loss abort that copies the full transcript to the clipboard.
 - **Smart leading space & spoken commands**: Inserts a leading space when dictating after non-whitespace text (except after `( [ { " '` and in terminals/IDEs). Supports `new line` (`\n`) and `new paragraph` (`\n\n`), emitted as `Shift+Return` in chat apps.
-- **Personal dictionary & cleanup**: Precompiled `AhoCorasick` filler/stutter removal (preserving `"um"` in German/Portuguese; English-only stutter removal preserving `had`, `that`, `very`, `no`, `really`, `so`, `bye` and punctuation/filler boundaries), inline punctuation spacing, `[replacements]`, and `RegexSet`-gated `[[regex]]` rules in `dictionary.toml`. Strips trailing periods from single-sentence messages in chat apps.
-- **Zero-idle-cost menu-bar shell**: `LSUIElement` app with a `38×22 pt` caret-tracked waveform pill. The CoreAudio stream is opened only while recording; the 60 fps `NSTimer` is invalidated immediately when idle.
+- **Personal dictionary & cleanup**: Precompiled `AhoCorasick` filler/stutter removal (preserving `"um"` in German/Portuguese; English-only stutter removal preserving `had`, `that`, `very`, `no`, `really`, `so`, `bye` and punctuation/filler boundaries), inline punctuation spacing, stray closing-quote / `.’.` / `.”.` double-stop cleanup (preserving matched quotes and word-internal apostrophes), an **Auto Punctuation** toggle (default on; when off, strips word/sentence `,` and `.` in all apps while keeping `?`, `!`, decimals, thousands separators, filenames, URLs, ellipses, and `dictionary.toml` replacement punctuation), `[replacements]`, and `RegexSet`-gated `[[regex]]` rules in `dictionary.toml`. Strips trailing periods from single-sentence messages in chat apps.
+- **Zero-idle-cost menu-bar shell**: `LSUIElement` app with a `68×24 pt` caret-tracked CoreAnimation **Dust Orb / Settling Dust** pill (`Idle`, `Speaking`, `Pause`, and `Transcribing` stages, subtle warm tint for Hands-Free). The CoreAudio stream is opened only while recording; the 60 fps `NSTimer` is invalidated immediately when hidden.
 - **Launch at Login**: Menu toggle that atomically writes `~/Library/LaunchAgents/com.saikumargudelly.hush.plist` with `MallocLargeCache=0` (and upgrades legacy plists missing it at startup).
 
 ## Resource Footprint & Benchmarks
@@ -28,7 +28,7 @@ Measured on macOS 27.3.1 (Apple M2, 4 P-cores), release profile (`opt-level = 3`
 | Idle CPU usage | `0.0%` | `ps -o %cpu -p <pid>` (live) |
 | Cold idle `phys_footprint` (`MallocLargeCache=0`) | `~70.6 MB` (`68 MB` live / `69 MB` peak, `63.0 MiB` RSS) | Controlled probe / `footprint <pid>` |
 | Memory leaks (controlled probe) | `0` | `leaks` |
-| Unit tests | `55 passed` (`0.01 s`, no hardware or models needed) | `cargo test` |
+| Unit tests | `59 passed` (`0.01 s`, no hardware or models needed) | `cargo test` |
 
 ## Install & Build
 
@@ -74,7 +74,7 @@ By default, `./scripts/bundle.sh` checks `HUSH_SIGN_IDENTITY`, then looks for a 
 
 User files live under `~/Library/Application Support/Hush/`:
 
-- **`config.toml`** — App preferences (`active_language`, `installed_packs`, `auto_enter_on_silence`, `remove_fillers`, `romanize_output`, `paste_fallback_chars`). Legacy key `romanize_telugu` is accepted as an alias for `romanize_output`; removed keys such as `typing_speed` are ignored without resetting other settings.
+- **`config.toml`** — App preferences (`active_language`, `installed_packs`, `auto_enter_on_silence`, `remove_fillers`, `romanize_output`, `auto_punctuation`, `paste_fallback_chars`). Legacy key `romanize_telugu` is accepted as an alias for `romanize_output`; removed keys such as `typing_speed` are ignored without resetting other settings.
 - **`dictionary.toml`** — Compiled once at startup (restart Hush after editing). Supports `fillers`, `[replacements]`, and `[[regex]]` entries. Open it via **Open Dictionary…** in the menu bar.
 - **`models/`** — Downloaded `.tzf` language packs and `silero_vad.onnx`.
 

@@ -466,6 +466,10 @@ fn iscii_anusvara_char(
         let next_off = n as u32 - base;
         let is_cons = iscii_consonant(next_off).is_some() || iscii_special_consonant(n).is_some();
         let is_labial = (0x2A..=0x2E).contains(&next_off);
+        // Telugu anusvara is pronounced 'm' before ర, ల, వ, శ, ష, స, హ (e.g. ప్రపంచంలో -> prapanchamlo).
+        if base == 0x0C00 && matches!(next_off, 0x30 | 0x32 | 0x35 | 0x36 | 0x37 | 0x38 | 0x39) {
+            return "m";
+        }
         if is_cons && !is_labial {
             return "n";
         }
@@ -1305,6 +1309,23 @@ mod tests {
             romanize_text("తెలుగులో టైప్ చేయండి", Some("te")),
             "telugulo taip cheyandi"
         );
+        assert_eq!(
+            romanize_text("రాముడంతటి గొప్పవాడు ఈ ప్రపంచంలో లేనే లేడు.", Some("te")),
+            "raamudantati goppavaadu ee prapanchamlo lene ledu."
+        );
+        // Telugu anusvara -> 'm' before ల, వ, ర, స, ష, శ, హ; keeps 'n' before other non-labials.
+        assert_eq!(romanize_text("ప్రపంచంలో", Some("te")), "prapanchamlo");
+        assert_eq!(romanize_text("సంవత్సరం", Some("te")), "samvatsaram");
+        assert_eq!(romanize_text("సంరక్షణ", Some("te")), "samrakshana");
+        assert_eq!(romanize_text("సంస్థ", Some("te")), "samstha");
+        assert_eq!(romanize_text("వంశం", Some("te")), "vamsham");
+        assert_eq!(romanize_text("సంశయం", Some("te")), "samshayam");
+        assert_eq!(romanize_text("సంహారం", Some("te")), "samhaaram");
+        assert_eq!(romanize_text("సంగీతం", Some("te")), "sangeetam");
+        assert_eq!(romanize_text("అంతా", Some("te")), "antaa");
+        // Other languages retain existing anusvara behavior before ల/వ/ర/స/ష/శ/హ.
+        assert_eq!(romanize_text("ಸಂಸಾರ", Some("kn")), "sansaara");
+        assert_eq!(romanize_text("संवाद", Some("hi")), "sanvaad");
         assert_eq!(romanize_text("౦౧౨౩", Some("te")), "0123");
 
         // Hindi (Devanagari, with word-final schwa deletion & nasalized 'n' endings)

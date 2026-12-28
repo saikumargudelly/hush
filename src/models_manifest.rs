@@ -1020,6 +1020,8 @@ pub struct AppConfig {
     pub remove_fillers: bool,
     #[serde(default = "default_true", alias = "romanize_telugu")]
     pub romanize_output: bool,
+    #[serde(default = "default_true")]
+    pub auto_punctuation: bool,
     /// Character threshold for transient `NSPasteboard` + `Cmd+V` fallback (`0` disables).
     #[serde(default = "default_paste_fallback_chars")]
     pub paste_fallback_chars: usize,
@@ -1033,6 +1035,7 @@ impl Default for AppConfig {
             auto_enter_on_silence: true,
             remove_fillers: true,
             romanize_output: true,
+            auto_punctuation: true,
             paste_fallback_chars: DEFAULT_PASTE_FALLBACK_CHARS,
         }
     }
@@ -1578,12 +1581,14 @@ mod tests {
             auto_enter_on_silence: false,
             remove_fillers: false,
             romanize_output: false,
+            auto_punctuation: false,
             paste_fallback_chars: 90,
         };
         save_config_to(&cfg_file, &cfg).unwrap();
         let raw = fs::read_to_string(&cfg_file).unwrap();
         assert!(!raw.contains("typing_speed"));
         assert!(raw.contains("romanize_output = false"));
+        assert!(raw.contains("auto_punctuation = false"));
         assert!(raw.contains("paste_fallback_chars = 90"));
         let loaded = load_config_from(&cfg_file);
         assert_eq!(loaded.active_language.as_deref(), Some("te"));
@@ -1591,6 +1596,7 @@ mod tests {
         assert!(!loaded.auto_enter_on_silence);
         assert!(!loaded.remove_fillers);
         assert!(!loaded.romanize_output);
+        assert!(!loaded.auto_punctuation);
         assert_eq!(loaded.paste_fallback_chars, 90);
 
         // Legacy key alias `romanize_telugu` still deserializes into `romanize_output`.
@@ -1632,6 +1638,7 @@ paste_fallback_chars = 60
         assert!(legacy.auto_enter_on_silence);
         assert!(legacy.remove_fillers);
         assert!(legacy.romanize_output);
+        assert!(legacy.auto_punctuation);
         assert_eq!(legacy.paste_fallback_chars, DEFAULT_PASTE_FALLBACK_CHARS);
         let _ = fs::remove_dir_all(&tmp);
     }

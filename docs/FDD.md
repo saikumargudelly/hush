@@ -1,6 +1,6 @@
 # Functional Design Document (FDD)
 
-This document specifies the exact implemented behavior of every user-facing feature in Hush `v0.1.0`.
+This document specifies the exact implemented behavior of every user-facing feature in Hush `v0.1.1`.
 
 ## 1. Global Hotkeys & Cancellation
 
@@ -31,6 +31,7 @@ Menu items (in order):
 - **Auto-Enter on Silence** — toggles `config.auto_enter_on_silence` (default `true`).
 - **Remove Fillers & Stutters** — toggles `config.remove_fillers` (default `true`).
 - **Romanize Output (Latin)** — toggles `config.romanize_output` (default `true`).
+- **Auto Punctuation** — toggles `config.auto_punctuation` (default `true`); when off, strips word/sentence `,` and `.` across all apps while preserving `?`, `!`, decimals, thousands separators, filenames, URLs, ellipses, and `dictionary.toml` replacement punctuation.
 - **Launch at Login** — toggles presence of `~/Library/LaunchAgents/com.saikumargudelly.hush.plist`.
 - **Open Dictionary…** — ensures starter `dictionary.toml` exists and opens it in the default editor.
 - **Copy Last Dictation** — copies the most recent entry of the in-memory ring buffer (max `5` entries). Disabled when empty.
@@ -39,7 +40,7 @@ Menu items (in order):
 
 ## 3. Caret-Tracked HUD Pill
 
-A borderless, non-activating `NSPanel` (`38×22 pt`, `NSPopUpMenuWindowLevel`, `ignoresMouseEvents = true`, `CanJoinAllSpaces | FullScreenAuxiliary | Transient`) renders 5 animated vertical bars whose color shifts from white-silver to soft sky blue with input RMS amplitude.
+A borderless, non-activating `NSPanel` (`68×24 pt`, `NSPopUpMenuWindowLevel`, `ignoresMouseEvents = true`, `CanJoinAllSpaces | FullScreenAuxiliary | Transient`) renders 36 pure CoreAnimation particle layers and a minimal I-beam text cursor in a `#0f1020` capsule with a `0.75 pt` hairline border. Stages transition smoothly across **Idle** (centered breathing dust orb), **Speaking** (RMS-reactive full-width scatter), **Pause** (suspended dimmed horizontal ribbon after `≥ 0.32 s` post-speech silence), and **Transcribing** (dust funneling rightward into the white I-beam cursor). Push-to-Talk uses `#8cc4ff` / `#c7b5ff` particles; Hands-Free shifts smoothly to warm `#ffbe8a` / `#f4a8d0`.
 
 Positioning priority (`position_indicator` in `src/hud.rs`):
 1. **Exact text caret** (`AXSelectedTextRange` → `AXBoundsForRange`, height `0 < h < 120 pt`): placed `10 pt` to the right of the caret, vertically centered.
@@ -104,8 +105,9 @@ If `true` and the emitted text does not already start with whitespace, a single 
      - Strips preceding spaces, tabs, `,`, `;`, `:` and trailing spaces, tabs, `,`, `;`, `:`, `.`, `!`, `?` around the command.
    - **Newlines in chat apps**: `TypeWorker` emits `Shift+Return` (`CGEventFlagShift`) for `'\n'` in `CHAT_BUNDLE_IDS` (`com.tinyspeck.slackmacgap`, `com.apple.mobilesms`, `net.whatsapp.whatsapp`, `desktop.whatsapp`, `com.hnc.discord`, `ru.keepcoder.telegram`, `org.telegram.desktop`), and plain `Return` everywhere else.
 2. **Tier 1 Romanization** (when `romanize_output = true` and input contains a supported script code point): see Section 7.
-3. **Pass 2 (`RegexSet` fast gate)**: Runs only matching `[[regex]]` rules in declaration order; unmatched utterances allocate nothing extra for regex replacement.
-4. **Finalize (`finalize_transcript`)**: In chat apps (`CHAT_BUNDLE_IDS`), strips a single trailing `.` on single-sentence utterances (leaving `...`, `!`, `?`, and multi-sentence text ending with `. ` / `! ` / `? ` intact).
+3. **Quote & Punctuation Cleanup**: Always removes unmatched curly and straight closing quotes (`’`/`”`/`'`/`"`, never word-internal apostrophes between alphanumerics) and collapses `.’.` / `.”.` / `.'.` / `.".` (and redundant `.` after `?.`/`!.`/`….`) to a single terminator. When `auto_punctuation = false`, also removes unprotected word/sentence-ending `,` and `.` across all apps while keeping `?`, `!`, decimals, thousands separators, filenames, URLs, ellipses, and punctuation emitted by `dictionary.toml` `[replacements]`.
+4. **Pass 2 (`RegexSet` fast gate)**: Runs only matching `[[regex]]` rules in declaration order; unmatched utterances allocate nothing extra for regex replacement.
+5. **Finalize (`finalize_transcript`)**: In chat apps (`CHAT_BUNDLE_IDS`), strips a single trailing `.` on single-sentence utterances (leaving `...`, `!`, `?`, and multi-sentence text ending with `. ` / `! ` / `? ` intact).
 
 ## 7. Tier 1 Romanization Matrix
 
@@ -119,7 +121,7 @@ Implemented in `src/romanize.rs` as zero-allocation-table rule-based translitera
 | Gujarati | `U+0A80..=U+0AFF` | Vocalic `r` → `ru`/`roo`, word-final schwa deletion |
 | Odia | `U+0B00..=U+0B7F` | Vocalic `r` → `ru`/`roo`, preserves inherent `a`, special consonants `d`/`dh`/`y`/`w` |
 | Tamil | `U+0B80..=U+0BFF` | Dedicated mapper with pulli suppression and Tamil digits |
-| Telugu | `U+0C00..=U+0C7F` | Vocalic `r` → `ru`/`roo`, preserves inherent `a`, historic `ts`/`dz`, Telugu digits |
+| Telugu | `U+0C00..=U+0C7F` | Vocalic `r` → `ru`/`roo`, preserves inherent `a`, anusvara → `m` before `ర`, `ల`, `వ`, `శ`, `ష`, `స`, `హ` (and labials/word-end), historic `ts`/`dz`, Telugu digits |
 | Kannada | `U+0C80..=U+0CFF` | Vocalic `r` → `ru`/`roo`, preserves inherent `a` |
 | Malayalam | `U+0D00..=U+0D7F` | Vocalic `r` → `ru`/`roo`, chillu `n`/`r`/`l`/`k` |
 | Sinhala | `U+0D80..=U+0DFF` | Dedicated mapper with al-lakuna suppression and contextual anusvara |

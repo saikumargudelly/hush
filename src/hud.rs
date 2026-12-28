@@ -6,15 +6,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
-use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, Encode, Encoding, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-    NSBezierPath, NSButton, NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSFont, NSImage, NSMenu, NSMenuItem, NSPanel, NSPopUpMenuWindowLevel, NSProgressIndicator,
+    NSButton, NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSFont,
+    NSImage, NSMenu, NSMenuItem, NSPanel, NSPopUpMenuWindowLevel, NSProgressIndicator,
     NSProgressIndicatorStyle, NSScreen, NSScrollView, NSSearchField, NSStatusBar, NSStatusItem,
     NSTextField, NSVariableStatusItemLength, NSView, NSWindow, NSWindowCollectionBehavior,
     NSWindowStyleMask, NSWorkspace,
@@ -40,8 +40,8 @@ use crate::models_manifest::{
 };
 use crate::postprocess::{PostProcessOptions, ensure_dictionary_file, is_terminal_or_ide};
 
-const INDICATOR_W: f64 = 38.0;
-const INDICATOR_H: f64 = 22.0;
+const INDICATOR_W: f64 = 68.0;
+const INDICATOR_H: f64 = 24.0;
 const LANG_WIN_WIDTH: f64 = 580.0;
 const LANG_WIN_HEIGHT: f64 = 520.0;
 const MAX_RECENT_DICTATIONS: usize = 5;
@@ -356,119 +356,742 @@ fn open_system_settings(url_str: &str) {
     }
 }
 
-// ---------- Custom Views ----------
+// ---------- CoreAnimation / HUD Indicator ----------
 
-struct HudBgIvars;
+#[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {}
 
-define_class!(
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = HudBgIvars]
-    struct HudBackgroundView;
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGColorCreateSRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *mut c_void;
+    fn CGColorRelease(color: *mut c_void);
+}
 
-    impl HudBackgroundView {
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty_rect: NSRect) {
-            let b = self.bounds();
-            let bounds = NSRect::new(
-                NSPoint::new(0.5, 0.5),
-                NSSize::new((b.size.width - 1.0).max(0.0), (b.size.height - 1.0).max(0.0)),
-            );
-            let radius = bounds.size.height / 2.0;
-            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
-            let bg = NSColor::colorWithCalibratedRed_green_blue_alpha(0.07, 0.08, 0.10, 0.88);
-            bg.setFill();
-            path.fill();
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CATransform3D {
+    m11: f64,
+    m12: f64,
+    m13: f64,
+    m14: f64,
+    m21: f64,
+    m22: f64,
+    m23: f64,
+    m24: f64,
+    m31: f64,
+    m32: f64,
+    m33: f64,
+    m34: f64,
+    m41: f64,
+    m42: f64,
+    m43: f64,
+    m44: f64,
+}
 
-            let border = NSColor::colorWithCalibratedRed_green_blue_alpha(1.0, 1.0, 1.0, 0.18);
-            border.setStroke();
-            path.setLineWidth(0.75);
-            path.stroke();
+impl CATransform3D {
+    fn scale(s: f64) -> Self {
+        Self {
+            m11: s,
+            m12: 0.0,
+            m13: 0.0,
+            m14: 0.0,
+            m21: 0.0,
+            m22: s,
+            m23: 0.0,
+            m24: 0.0,
+            m31: 0.0,
+            m32: 0.0,
+            m33: 1.0,
+            m34: 0.0,
+            m41: 0.0,
+            m42: 0.0,
+            m43: 0.0,
+            m44: 1.0,
         }
     }
-);
+}
 
-impl HudBackgroundView {
-    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(HudBgIvars);
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+unsafe impl Encode for CATransform3D {
+    const ENCODING: Encoding = Encoding::Struct(
+        "CATransform3D",
+        &[
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+        ],
+    );
+}
+
+struct OwnedCgColor(*mut c_void);
+
+impl OwnedCgColor {
+    fn srgb(rgb: [f64; 3], alpha: f64) -> Self {
+        let ptr = unsafe { CGColorCreateSRGB(rgb[0], rgb[1], rgb[2], alpha) };
+        Self(ptr)
+    }
+
+    fn as_ptr(&self) -> *const c_void {
+        self.0
     }
 }
 
-struct WaveformIvars {
-    rms: RefCell<Option<Arc<AtomicU32>>>,
-    smoothed: RefCell<f32>,
-    phase: RefCell<f32>,
+impl Drop for OwnedCgColor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CGColorRelease(self.0) };
+        }
+    }
 }
 
-define_class!(
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = WaveformIvars]
-    struct WaveformView;
+const HUD_PARTICLE_COUNT: usize = 36;
+const HUD_CURSOR_X: f64 = 57.0;
+const HUD_CURSOR_STEM_W: f64 = 1.25;
+const HUD_CURSOR_STEM_H: f64 = 9.6;
+const HUD_CURSOR_SERIF_W: f64 = 4.2;
+const HUD_CURSOR_SERIF_H: f64 = 1.1;
+const HUD_SPEAK_ON_TARGET: f32 = 0.08;
+const HUD_SPEAK_HOLD_TARGET: f32 = 0.05;
+const HUD_PAUSE_DELAY_SECS: f32 = 0.32;
+const HUD_APPEAR_SECS: f32 = 0.120;
+const HUD_DISMISS_SECS: f32 = 0.100;
+const HUD_APPEAR_START_SCALE: f32 = 0.90;
+const HUD_DISMISS_END_SCALE: f32 = 0.92;
 
-    impl WaveformView {
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty_rect: NSRect) {
-            let bounds = self.bounds();
-            let level = *self.ivars().smoothed.borrow();
-            let phase = *self.ivars().phase.borrow();
+// Midnight-navy capsule (#0f1020) with soft sky/lavender particles for Push-to-Talk
+// (#8cc4ff / #c7b5ff) and warm amber-peach / rose-lavender for Hands-Free (#ffbe8a / #f4a8d0).
+const CAPSULE_BG: [f64; 3] = [
+    0x0F as f64 / 255.0,
+    0x10 as f64 / 255.0,
+    0x20 as f64 / 255.0,
+];
+const PTT_PRIMARY: [f64; 3] = [
+    0x8C as f64 / 255.0,
+    0xC4 as f64 / 255.0,
+    0xFF as f64 / 255.0,
+];
+const PTT_SECONDARY: [f64; 3] = [
+    0xC7 as f64 / 255.0,
+    0xB5 as f64 / 255.0,
+    0xFF as f64 / 255.0,
+];
+const PTT_CURSOR: [f64; 3] = [
+    0xF4 as f64 / 255.0,
+    0xF8 as f64 / 255.0,
+    0xFF as f64 / 255.0,
+];
+const PTT_RIM: [f64; 3] = [1.0, 1.0, 1.0];
 
-            let bars = 5usize;
-            let bar_w = 2.6;
-            let gap = 2.8;
-            let total_w = bars as f64 * bar_w + (bars - 1) as f64 * gap;
-            let start_x = (bounds.size.width - total_w) / 2.0;
-            let center_y = bounds.size.height / 2.0;
-            let max_h = bounds.size.height - 8.0;
+const HF_PRIMARY: [f64; 3] = [
+    0xFF as f64 / 255.0,
+    0xBE as f64 / 255.0,
+    0x8A as f64 / 255.0,
+];
+const HF_SECONDARY: [f64; 3] = [
+    0xF4 as f64 / 255.0,
+    0xA8 as f64 / 255.0,
+    0xD0 as f64 / 255.0,
+];
+const HF_CURSOR: [f64; 3] = [
+    0xFF as f64 / 255.0,
+    0xF6 as f64 / 255.0,
+    0xEE as f64 / 255.0,
+];
+const HF_RIM: [f64; 3] = [1.0, 0.84, 0.70];
 
-            let intensity = level.clamp(0.0, 1.0);
-            // Smoothly shift from crisp white-silver while listening to soft sky blue while speaking.
-            let r = 0.86 - 0.42 * intensity as f64;
-            let g = 0.90 - 0.04 * intensity as f64;
-            let b = 0.96 + 0.04 * intensity as f64;
-            let color = NSColor::colorWithCalibratedRed_green_blue_alpha(r, g, b, 0.95);
-            color.setFill();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HudMode {
+    Hidden,
+    Listening,
+    HandsFree,
+    Processing,
+}
 
-            for i in 0..bars {
-                let dist_center = ((i as f32 - 2.0).abs()) / 2.0;
-                let envelope = 1.0 - dist_center * 0.40;
-                let breath = 0.65 + 0.35 * (phase + i as f32 * 0.85).sin();
-                let active_h = 0.22 + 0.78 * intensity;
-                let h = (max_h * (active_h * envelope * breath) as f64).max(3.0);
-                let rect = NSRect::new(
-                    NSPoint::new(start_x + i as f64 * (bar_w + gap), center_y - h / 2.0),
-                    NSSize::new(bar_w, h),
-                );
-                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    rect,
-                    bar_w / 2.0,
-                    bar_w / 2.0,
-                );
-                path.fill();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HudStage {
+    Idle,
+    Speaking,
+    Pause,
+    Transcribing,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ParticleSeed {
+    h0: f32,
+    h1: f32,
+    h2: f32,
+    h3: f32,
+    h4: f32,
+    h5: f32,
+    h6: f32,
+    is_secondary: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ParticleSnapshot {
+    x: f64,
+    y: f64,
+    r: f64,
+    opacity: f32,
+    is_secondary: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HudFrameSnapshot {
+    visible: bool,
+    alpha: f64,
+    scale: f64,
+    rim_color: [f64; 3],
+    rim_alpha: f64,
+    primary_color: [f64; 3],
+    secondary_color: [f64; 3],
+    cursor_color: [f64; 3],
+    cursor_opacity: f32,
+    particles: [ParticleSnapshot; HUD_PARTICLE_COUNT],
+}
+
+fn dust_hash(n: f32) -> f32 {
+    let v = (n * 91.7).sin() * 4375.5;
+    v - v.floor()
+}
+
+fn make_particle_seeds() -> [ParticleSeed; HUD_PARTICLE_COUNT] {
+    let mut seeds = [ParticleSeed {
+        h0: 0.0,
+        h1: 0.0,
+        h2: 0.0,
+        h3: 0.0,
+        h4: 0.0,
+        h5: 0.0,
+        h6: 0.0,
+        is_secondary: false,
+    }; HUD_PARTICLE_COUNT];
+    for (j, seed) in seeds.iter_mut().enumerate() {
+        let jf = j as f32;
+        *seed = ParticleSeed {
+            h0: dust_hash(jf),
+            h1: dust_hash(jf + 1.0),
+            h2: dust_hash(jf + 2.0),
+            h3: dust_hash(jf + 3.0),
+            h4: dust_hash(jf + 4.0),
+            h5: dust_hash(jf + 5.0),
+            h6: dust_hash(jf + 7.0),
+            is_secondary: j.is_multiple_of(3),
+        };
+    }
+    seeds
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+fn lerp_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    let k = t.clamp(0.0, 1.0);
+    [
+        lerp_f64(a[0], b[0], k),
+        lerp_f64(a[1], b[1], k),
+        lerp_f64(a[2], b[2], k),
+    ]
+}
+
+struct HudAnimState {
+    mode: HudMode,
+    stage: HudStage,
+    dismissing: bool,
+    alpha: f32,
+    scale: f32,
+    transition_t: f32,
+    transition_start_alpha: f32,
+    transition_start_scale: f32,
+    smoothed_rms: f32,
+    has_spoken: bool,
+    since_speech: f32,
+    mode_blend: f32,
+    // Convex blend weights for [Idle, Speaking, Pause, Transcribing]; always sum to 1.0.
+    stage_w: [f32; 4],
+    time: f32,
+    orb_time: f32,
+    pause_time: f32,
+    trans_time: f32,
+    seeds: [ParticleSeed; HUD_PARTICLE_COUNT],
+    last_tick: Option<Instant>,
+}
+
+impl HudAnimState {
+    fn new() -> Self {
+        Self {
+            mode: HudMode::Hidden,
+            stage: HudStage::Idle,
+            dismissing: false,
+            alpha: 0.0,
+            scale: HUD_APPEAR_START_SCALE,
+            transition_t: 1.0,
+            transition_start_alpha: 0.0,
+            transition_start_scale: HUD_APPEAR_START_SCALE,
+            smoothed_rms: 0.0,
+            has_spoken: false,
+            since_speech: 0.0,
+            mode_blend: 0.0,
+            stage_w: [1.0, 0.0, 0.0, 0.0],
+            time: 0.0,
+            orb_time: 0.0,
+            pause_time: 0.0,
+            trans_time: 0.0,
+            seeds: make_particle_seeds(),
+            last_tick: None,
+        }
+    }
+
+    fn begin_show(&mut self, mode: HudMode, now: Instant) {
+        let resuming = self.mode != HudMode::Hidden;
+        if resuming {
+            self.transition_start_alpha = self.alpha;
+            self.transition_start_scale = self.scale;
+        } else {
+            self.alpha = 0.0;
+            self.scale = HUD_APPEAR_START_SCALE;
+            self.transition_start_alpha = 0.0;
+            self.transition_start_scale = HUD_APPEAR_START_SCALE;
+            self.smoothed_rms = 0.0;
+            self.time = 0.0;
+            self.orb_time = 0.0;
+            self.pause_time = 0.0;
+            self.trans_time = 0.0;
+            self.mode_blend = if mode == HudMode::HandsFree { 1.0 } else { 0.0 };
+        }
+        self.mode = mode;
+        self.stage = HudStage::Idle;
+        self.stage_w = [1.0, 0.0, 0.0, 0.0];
+        self.has_spoken = false;
+        self.since_speech = 0.0;
+        self.dismissing = false;
+        self.transition_t = 0.0;
+        self.last_tick = Some(now);
+    }
+
+    fn set_mode(&mut self, mode: HudMode) {
+        if self.mode == HudMode::Hidden || self.dismissing {
+            return;
+        }
+        self.mode = mode;
+        if mode == HudMode::Processing {
+            self.stage = HudStage::Transcribing;
+        }
+    }
+
+    /// Returns `true` if a fade-out transition is now running.
+    fn begin_dismiss(&mut self, now: Instant) -> bool {
+        if self.mode == HudMode::Hidden {
+            return false;
+        }
+        if !self.dismissing {
+            self.dismissing = true;
+            self.transition_t = 0.0;
+            self.transition_start_alpha = self.alpha;
+            self.transition_start_scale = self.scale;
+            self.last_tick = Some(now);
+        }
+        true
+    }
+
+    fn reset_hidden(&mut self) {
+        *self = Self::new();
+    }
+
+    fn advance(&mut self, raw_rms: f32, now: Instant) -> HudFrameSnapshot {
+        let dt = self
+            .last_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.001, 0.05);
+        self.last_tick = Some(now);
+
+        if self.mode == HudMode::Hidden {
+            return self.snapshot();
+        }
+
+        if self.dismissing {
+            self.transition_t = (self.transition_t + dt / HUD_DISMISS_SECS).min(1.0);
+            let e = ease_out_cubic(self.transition_t);
+            self.alpha = self.transition_start_alpha * (1.0 - e);
+            self.scale = self.transition_start_scale
+                + (HUD_DISMISS_END_SCALE - self.transition_start_scale) * e;
+            if self.transition_t >= 1.0 {
+                self.reset_hidden();
+                return self.snapshot();
+            }
+        } else if self.transition_t < 1.0 {
+            self.transition_t = (self.transition_t + dt / HUD_APPEAR_SECS).min(1.0);
+            let e = ease_out_cubic(self.transition_t);
+            self.alpha = self.transition_start_alpha + (1.0 - self.transition_start_alpha) * e;
+            self.scale = self.transition_start_scale + (1.0 - self.transition_start_scale) * e;
+        } else {
+            self.alpha = 1.0;
+            self.scale = 1.0;
+        }
+
+        // Smooth mode tint shift (Sky/Lavender <-> Soft Amber/Rose); Processing preserves prior tint.
+        let target_mode_blend = match self.mode {
+            HudMode::Listening => Some(0.0),
+            HudMode::HandsFree => Some(1.0),
+            HudMode::Processing | HudMode::Hidden => None,
+        };
+        if let Some(target_mb) = target_mode_blend {
+            let mb_coeff = 1.0 - (-14.0 * dt).exp();
+            self.mode_blend += (target_mb - self.mode_blend) * mb_coeff;
+        }
+
+        // Quiet laptop-mic curve with frame-rate-independent fast attack / smooth decay.
+        let target_rms = if self.mode == HudMode::Processing || self.dismissing {
+            0.0
+        } else {
+            ((raw_rms - 0.004).max(0.0) * 10.5).clamp(0.0, 1.0)
+        };
+        let rms_rate = if target_rms > self.smoothed_rms {
+            24.0
+        } else {
+            7.5
+        };
+        let rms_coeff = 1.0 - (-rms_rate * dt).exp();
+        self.smoothed_rms += (target_rms - self.smoothed_rms) * rms_coeff;
+        if target_rms == 0.0 && self.smoothed_rms < 0.004 {
+            self.smoothed_rms = 0.0;
+        }
+
+        // Derive distinct visual stage: Idle -> Speaking <-> Pause -> Transcribing.
+        if !self.dismissing {
+            if self.mode == HudMode::Processing {
+                self.stage = HudStage::Transcribing;
+            } else if target_rms >= HUD_SPEAK_ON_TARGET {
+                self.has_spoken = true;
+                self.since_speech = 0.0;
+                self.stage = HudStage::Speaking;
+            } else if self.has_spoken {
+                if target_rms < HUD_SPEAK_HOLD_TARGET {
+                    self.since_speech += dt;
+                }
+                self.stage = if self.since_speech >= HUD_PAUSE_DELAY_SECS {
+                    HudStage::Pause
+                } else {
+                    HudStage::Speaking
+                };
+            } else {
+                self.stage = HudStage::Idle;
             }
         }
+
+        let target_w = match self.stage {
+            HudStage::Idle => [1.0, 0.0, 0.0, 0.0],
+            HudStage::Speaking => [0.0, 1.0, 0.0, 0.0],
+            HudStage::Pause => [0.0, 0.0, 1.0, 0.0],
+            HudStage::Transcribing => [0.0, 0.0, 0.0, 1.0],
+        };
+        let blend_rate = match self.stage {
+            HudStage::Speaking => 16.0,
+            HudStage::Transcribing => 12.0,
+            HudStage::Pause => 7.5,
+            HudStage::Idle => 10.0,
+        };
+        let k = 1.0 - (-blend_rate * dt).exp();
+        for (w, target) in self.stage_w.iter_mut().zip(target_w.iter()) {
+            *w += (target - *w) * k;
+        }
+
+        let tau_wrap = std::f32::consts::TAU * 100.0;
+        self.time = (self.time + dt) % tau_wrap;
+        self.orb_time = (self.orb_time + dt) % tau_wrap;
+        self.pause_time = (self.pause_time + dt) % tau_wrap;
+        if self.stage == HudStage::Transcribing || self.stage_w[3] > 0.01 {
+            self.trans_time = (self.trans_time + dt) % 1000.0;
+        }
+
+        self.snapshot()
     }
+
+    fn snapshot(&self) -> HudFrameSnapshot {
+        let mb = self.mode_blend as f64;
+        let primary_color = lerp_rgb(PTT_PRIMARY, HF_PRIMARY, mb);
+        let secondary_color = lerp_rgb(PTT_SECONDARY, HF_SECONDARY, mb);
+        let cursor_color = lerp_rgb(PTT_CURSOR, HF_CURSOR, mb);
+        let rim_color = lerp_rgb(PTT_RIM, HF_RIM, mb);
+
+        let [w_idle, w_speak, w_pause, w_trans] = self.stage_w;
+        let amp = self.smoothed_rms.clamp(0.0, 1.0);
+        let cx = INDICATOR_W as f32 / 2.0;
+        let cy = INDICATOR_H as f32 / 2.0;
+
+        let mut particles = [ParticleSnapshot {
+            x: cx as f64,
+            y: cy as f64,
+            r: 0.7,
+            opacity: 0.0,
+            is_secondary: false,
+        }; HUD_PARTICLE_COUNT];
+
+        for (j, (out, seed)) in particles.iter_mut().zip(self.seeds.iter()).enumerate() {
+            let jf = j as f32;
+
+            // 1. Idle: calm centered Dust Orb slowly orbiting and breathing.
+            let orb_angle =
+                seed.h0 * std::f32::consts::TAU + self.orb_time * (0.45 + seed.h1 * 0.45);
+            let orb_rad =
+                (2.0 + seed.h2 * 5.0) * (0.85 + 0.15 * (self.orb_time * 2.0 + seed.h3 * 3.0).sin());
+            let ix = cx + orb_angle.cos() * orb_rad;
+            let iy = cy + orb_angle.sin() * orb_rad * 0.88;
+            let ir = 0.55 + seed.h4 * 0.60;
+            let ia = 0.48 + 0.42 * (0.5 + 0.5 * (self.orb_time * 1.6 + jf).sin());
+
+            // 2. Speaking: lively full-width dust scatter bouncing with voice RMS.
+            let speak_bx = 10.0 + seed.h0 * 48.0;
+            let sx = speak_bx + (self.time * (1.4 + seed.h1 * 2.2) + jf).sin() * (1.8 + amp * 2.6);
+            let sy = cy
+                + (self.time * (3.6 + seed.h2 * 4.4) + jf * 1.9).sin()
+                    * (2.0 + amp * 7.6 * (0.35 + 0.65 * seed.h5));
+            let sr = 0.60 + seed.h4 * 0.72 + amp * 0.36;
+            let sa = 0.74 + 0.26 * amp;
+
+            // 3. Pause: hushed, suspended horizontal ribbon holding still between words.
+            let px_p = 13.0 + seed.h0 * 42.0 + (self.pause_time * 0.65 + jf).sin() * 0.35;
+            let py_p =
+                cy + (seed.h3 - 0.5) * 2.6 + (self.pause_time * 0.85 + jf * 0.7).sin() * 0.35;
+            let pr = 0.52 + seed.h4 * 0.46;
+            let pa = 0.22 + 0.26 * (0.5 + 0.5 * (self.pause_time * 1.1 + seed.h1 * 6.0).sin());
+
+            // 4. Transcribing: settling dust funneling rightward into the white I-beam cursor.
+            let trans_bx = 9.0 + seed.h0 * 41.0;
+            let p = (seed.h6 + self.trans_time * 0.95).fract();
+            let tx = trans_bx + (54.5 - trans_bx) * p * p;
+            let ty = cy + (seed.h3 - 0.5) * 14.0 * (1.0 - p);
+            let tr = (0.58 + seed.h4 * 0.75) * (1.0 - 0.35 * p);
+            let fade_in = (p / 0.14).clamp(0.0, 1.0);
+            let fade_out = ((1.0 - p) / 0.14).clamp(0.0, 1.0);
+            let ta = (0.28 + 0.72 * fade_in) * fade_out;
+
+            let x = (ix * w_idle + sx * w_speak + px_p * w_pause + tx * w_trans).clamp(4.0, 64.0);
+            let y = (iy * w_idle + sy * w_speak + py_p * w_pause + ty * w_trans).clamp(3.6, 20.4);
+            let r = (ir * w_idle + sr * w_speak + pr * w_pause + tr * w_trans).max(0.45);
+            let opacity =
+                (ia * w_idle + sa * w_speak + pa * w_pause + ta * w_trans).clamp(0.0, 1.0);
+
+            *out = ParticleSnapshot {
+                x: x as f64,
+                y: y as f64,
+                r: r as f64,
+                opacity,
+                is_secondary: seed.is_secondary,
+            };
+        }
+
+        let cursor_pulse = 0.72 + 0.28 * (self.trans_time * 6.5).sin().abs();
+        let cursor_opacity = (w_trans * cursor_pulse).clamp(0.0, 1.0);
+        let base_rim_alpha =
+            (0.15 * w_idle + (0.21 + 0.06 * amp) * w_speak + 0.10 * w_pause + 0.20 * w_trans)
+                as f64;
+        let rim_alpha = base_rim_alpha + 0.05 * mb;
+
+        HudFrameSnapshot {
+            visible: self.mode != HudMode::Hidden,
+            alpha: self.alpha as f64,
+            scale: self.scale as f64,
+            rim_color,
+            rim_alpha,
+            primary_color,
+            secondary_color,
+            cursor_color,
+            cursor_opacity,
+            particles,
+        }
+    }
+}
+
+fn ca_transaction_disable_actions<F: FnOnce()>(f: F) {
+    let Some(cls) = AnyClass::get(c"CATransaction") else {
+        return;
+    };
+    unsafe {
+        let _: () = msg_send![cls, begin];
+        let _: () = msg_send![cls, setDisableActions: Bool::YES];
+        f();
+        let _: () = msg_send![cls, commit];
+    }
+}
+
+fn create_ca_layer(class_name: &std::ffi::CStr) -> Option<Retained<AnyObject>> {
+    let cls = AnyClass::get(class_name)?;
+    unsafe { msg_send![cls, layer] }
+}
+
+struct HudViewIvars {
+    rms: RefCell<Option<Arc<AtomicU32>>>,
+    anim: RefCell<HudAnimState>,
+    pill_layer: Retained<AnyObject>,
+    particle_layers: Vec<Retained<AnyObject>>,
+    cursor_layers: [Retained<AnyObject>; 3],
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = HudViewIvars]
+    struct HudView;
+
+    impl HudView {}
 );
 
-impl WaveformView {
+impl HudView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(WaveformIvars {
-            rms: RefCell::new(None),
-            smoothed: RefCell::new(0.0),
-            phase: RefCell::new(0.0),
+        let root_layer = create_ca_layer(c"CALayer").expect("CALayer available");
+        let pill_layer = create_ca_layer(c"CALayer").expect("CALayer available");
+        let mut particle_layers = Vec::with_capacity(HUD_PARTICLE_COUNT);
+        for _ in 0..HUD_PARTICLE_COUNT {
+            particle_layers.push(create_ca_layer(c"CALayer").expect("CALayer available"));
+        }
+        let cursor_layers = [
+            create_ca_layer(c"CALayer").expect("CALayer available"),
+            create_ca_layer(c"CALayer").expect("CALayer available"),
+            create_ca_layer(c"CALayer").expect("CALayer available"),
+        ];
+
+        let center = NSPoint::new(INDICATOR_W / 2.0, INDICATOR_H / 2.0);
+        let pill_bounds = NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(INDICATOR_W, INDICATOR_H),
+        );
+        let bg_color = OwnedCgColor::srgb(CAPSULE_BG, 0.94);
+
+        autoreleasepool(|_| {
+            ca_transaction_disable_actions(|| unsafe {
+                let _: () = msg_send![&*root_layer, setBounds: pill_bounds];
+                let _: () = msg_send![&*pill_layer, setBounds: pill_bounds];
+                let _: () = msg_send![&*pill_layer, setPosition: center];
+                let _: () = msg_send![&*pill_layer, setCornerRadius: INDICATOR_H / 2.0];
+                let _: () = msg_send![&*pill_layer, setBorderWidth: 0.75_f64];
+                let _: () = msg_send![&*pill_layer, setMasksToBounds: Bool::YES];
+                let _: () = msg_send![&*pill_layer, setBackgroundColor: bg_color.as_ptr()];
+                let _: () = msg_send![&*root_layer, addSublayer: &*pill_layer];
+
+                for dot in &particle_layers {
+                    let _: () = msg_send![&**dot, setOpacity: 0.0_f32];
+                    let _: () = msg_send![&*pill_layer, addSublayer: &**dot];
+                }
+
+                // I-beam text cursor: stem + top serif + bottom serif.
+                let stem_bounds = NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(HUD_CURSOR_STEM_W, HUD_CURSOR_STEM_H),
+                );
+                let serif_bounds = NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(HUD_CURSOR_SERIF_W, HUD_CURSOR_SERIF_H),
+                );
+                let serif_offset = (HUD_CURSOR_STEM_H - HUD_CURSOR_SERIF_H) / 2.0;
+                let parts = [
+                    (
+                        &cursor_layers[0],
+                        stem_bounds,
+                        NSPoint::new(HUD_CURSOR_X, INDICATOR_H / 2.0),
+                    ),
+                    (
+                        &cursor_layers[1],
+                        serif_bounds,
+                        NSPoint::new(HUD_CURSOR_X, INDICATOR_H / 2.0 + serif_offset),
+                    ),
+                    (
+                        &cursor_layers[2],
+                        serif_bounds,
+                        NSPoint::new(HUD_CURSOR_X, INDICATOR_H / 2.0 - serif_offset),
+                    ),
+                ];
+                for (layer, bounds, pos) in parts {
+                    let _: () = msg_send![&**layer, setBounds: bounds];
+                    let _: () = msg_send![&**layer, setPosition: pos];
+                    let _: () = msg_send![&**layer, setCornerRadius: 0.4_f64];
+                    let _: () = msg_send![&**layer, setOpacity: 0.0_f32];
+                    let _: () = msg_send![&*pill_layer, addSublayer: &**layer];
+                }
+            });
         });
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+
+        let this = mtm.alloc::<Self>().set_ivars(HudViewIvars {
+            rms: RefCell::new(None),
+            anim: RefCell::new(HudAnimState::new()),
+            pill_layer,
+            particle_layers,
+            cursor_layers,
+        });
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        unsafe {
+            let _: () = msg_send![&*view, setLayer: &*root_layer];
+        }
+        view.setWantsLayer(true);
+        view
+    }
+
+    fn set_contents_scale(&self, scale: f64) {
+        let s = scale.max(1.0);
+        autoreleasepool(|_| {
+            ca_transaction_disable_actions(|| unsafe {
+                let iv = self.ivars();
+                let _: () = msg_send![&*iv.pill_layer, setContentsScale: s];
+                for dot in &iv.particle_layers {
+                    let _: () = msg_send![&**dot, setContentsScale: s];
+                }
+                for part in &iv.cursor_layers {
+                    let _: () = msg_send![&**part, setContentsScale: s];
+                }
+            });
+        });
     }
 
     fn set_rms_handle(&self, rms: Option<Arc<AtomicU32>>) {
         *self.ivars().rms.borrow_mut() = rms;
-        if self.ivars().rms.borrow().is_none() {
-            *self.ivars().smoothed.borrow_mut() = 0.0;
-        }
     }
 
-    fn tick(&self) {
+    fn begin_show(&self, mode: HudMode, panel: &NSPanel) {
+        let snap = {
+            let mut anim = self.ivars().anim.borrow_mut();
+            anim.begin_show(mode, Instant::now());
+            anim.snapshot()
+        };
+        self.apply_snapshot(&snap, panel);
+    }
+
+    fn set_mode(&self, mode: HudMode) {
+        self.ivars().anim.borrow_mut().set_mode(mode);
+    }
+
+    fn begin_dismiss(&self) -> bool {
+        self.ivars().anim.borrow_mut().begin_dismiss(Instant::now())
+    }
+
+    fn reset_hidden(&self, panel: &NSPanel) {
+        let snap = {
+            let mut anim = self.ivars().anim.borrow_mut();
+            anim.reset_hidden();
+            anim.snapshot()
+        };
+        self.apply_snapshot(&snap, panel);
+    }
+
+    fn tick(&self, panel: &NSPanel) -> bool {
         let raw = self
             .ivars()
             .rms
@@ -476,17 +1099,47 @@ impl WaveformView {
             .as_ref()
             .map(|a| f32::from_bits(a.load(Ordering::Relaxed)))
             .unwrap_or(0.0);
-        // Logarithmic-ish response curves quiet laptop mics nicely without twitching on noise.
-        let target = ((raw - 0.004).max(0.0) * 10.5).clamp(0.0, 1.0);
-        let mut s = self.ivars().smoothed.borrow_mut();
-        let coeff = if target > *s { 0.36 } else { 0.14 };
-        *s += (target - *s) * coeff;
-        drop(s);
+        let snap = self.ivars().anim.borrow_mut().advance(raw, Instant::now());
+        self.apply_snapshot(&snap, panel);
+        snap.visible
+    }
 
-        let mut p = self.ivars().phase.borrow_mut();
-        *p = (*p + 0.16) % (std::f32::consts::TAU * 100.0);
-        drop(p);
-        self.setNeedsDisplay(true);
+    fn apply_snapshot(&self, snap: &HudFrameSnapshot, panel: &NSPanel) {
+        let iv = self.ivars();
+        let rim = OwnedCgColor::srgb(snap.rim_color, snap.rim_alpha);
+        let primary = OwnedCgColor::srgb(snap.primary_color, 1.0);
+        let secondary = OwnedCgColor::srgb(snap.secondary_color, 1.0);
+        let cursor = OwnedCgColor::srgb(snap.cursor_color, 1.0);
+
+        autoreleasepool(|_| {
+            panel.setAlphaValue(snap.alpha);
+            ca_transaction_disable_actions(|| unsafe {
+                let pill_tx = CATransform3D::scale(snap.scale);
+                let _: () = msg_send![&*iv.pill_layer, setTransform: pill_tx];
+                let _: () = msg_send![&*iv.pill_layer, setBorderColor: rim.as_ptr()];
+
+                for (layer, p) in iv.particle_layers.iter().zip(snap.particles.iter()) {
+                    let d = p.r * 2.0;
+                    let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(d, d));
+                    let pos = NSPoint::new(p.x, p.y);
+                    let color = if p.is_secondary {
+                        secondary.as_ptr()
+                    } else {
+                        primary.as_ptr()
+                    };
+                    let _: () = msg_send![&**layer, setBounds: bounds];
+                    let _: () = msg_send![&**layer, setPosition: pos];
+                    let _: () = msg_send![&**layer, setCornerRadius: p.r];
+                    let _: () = msg_send![&**layer, setBackgroundColor: color];
+                    let _: () = msg_send![&**layer, setOpacity: p.opacity];
+                }
+
+                for layer in &iv.cursor_layers {
+                    let _: () = msg_send![&**layer, setBackgroundColor: cursor.as_ptr()];
+                    let _: () = msg_send![&**layer, setOpacity: snap.cursor_opacity];
+                }
+            });
+        });
     }
 }
 
@@ -579,6 +1232,19 @@ define_class!(
                 APP_STATE.with(|slot| {
                     if let Some(state) = slot.borrow_mut().as_mut() {
                         state.config.romanize_output = !state.config.romanize_output;
+                        let _ = save_config(&state.config);
+                        state.rebuild_menu(mtm);
+                    }
+                });
+            }
+        }
+
+        #[unsafe(method(onToggleAutoPunctuation:))]
+        fn on_toggle_auto_punctuation(&self, _sender: Option<&AnyObject>) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                APP_STATE.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.config.auto_punctuation = !state.config.auto_punctuation;
                         let _ = save_config(&state.config);
                         state.rebuild_menu(mtm);
                     }
@@ -695,10 +1361,14 @@ define_class!(
 
         #[unsafe(method(onWaveformTick:))]
         fn on_waveform_tick(&self, _timer: &NSTimer) {
-            APP_STATE.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
-                    state.waveform_view.tick();
-                }
+            autoreleasepool(|_| {
+                APP_STATE.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut()
+                        && !state.hud_view.tick(&state.indicator_panel)
+                    {
+                        state.finish_hide_indicator();
+                    }
+                });
             });
         }
 
@@ -753,7 +1423,7 @@ struct AppState {
     handler: Retained<ActionHandler>,
     status_item: Retained<NSStatusItem>,
     indicator_panel: Retained<NSPanel>,
-    waveform_view: Retained<WaveformView>,
+    hud_view: Retained<HudView>,
     lang_window: Option<LanguageWindow>,
 
     config: AppConfig,
@@ -916,6 +1586,24 @@ impl AppState {
         });
         menu.addItem(&romanize_item);
 
+        let auto_punct_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str("Auto Punctuation"),
+                Some(sel!(onToggleAutoPunctuation:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe {
+            auto_punct_item.setTarget(Some(&*self.handler));
+        }
+        auto_punct_item.setState(if self.config.auto_punctuation {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        menu.addItem(&auto_punct_item);
+
         let launch_login_item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
@@ -1047,6 +1735,7 @@ impl AppState {
                     } else {
                         // Upgraded from initial tap into hands-free mode.
                         self.hands_free = true;
+                        self.hud_view.set_mode(HudMode::HandsFree);
                     }
                 }
                 HotkeyAction::StopPushToTalk => {
@@ -1323,14 +2012,14 @@ impl AppState {
         self.recording = true;
         self.hands_free = hands_free;
 
-        self.waveform_view
-            .set_rms_handle(Some(capture.rms_handle()));
+        self.hud_view.set_rms_handle(Some(capture.rms_handle()));
         self.audio = Some(capture);
 
         if let Some(asr) = &self.asr {
             let postprocess = PostProcessOptions {
                 remove_fillers: self.config.remove_fillers,
                 romanize_output: self.config.romanize_output,
+                auto_punctuation: self.config.auto_punctuation,
                 language_code: Some(active_lang),
                 bundle_id: self.expected_app.as_ref().and_then(|a| a.bundle_id.clone()),
             };
@@ -1385,8 +2074,12 @@ impl AppState {
             join,
         });
 
-        self.show_indicator(mtm);
-        self.start_waveform_timer();
+        let mode = if hands_free {
+            HudMode::HandsFree
+        } else {
+            HudMode::Listening
+        };
+        self.show_indicator(mode, mtm);
     }
 
     fn asr_sender_handle(&self) -> impl Fn(AsrCommand) + Send + 'static {
@@ -1401,7 +2094,6 @@ impl AppState {
     }
 
     fn stop_audio_pipeline(&mut self) {
-        self.stop_waveform_timer();
         if let Some(pump) = self.audio_pump.take() {
             pump.stop();
         }
@@ -1410,7 +2102,7 @@ impl AppState {
         if let Some(mut cap) = self.audio.take() {
             cap.stop();
         }
-        self.waveform_view.set_rms_handle(None);
+        self.hud_view.set_rms_handle(None);
         self.recording = false;
         self.hands_free = false;
     }
@@ -1432,6 +2124,10 @@ impl AppState {
         }
         self.stop_audio_pipeline();
         if let Some(session_id) = self.active_session_id {
+            self.hud_view.set_mode(HudMode::Processing);
+            if self.waveform_timer.is_none() {
+                self.start_waveform_timer();
+            }
             if let Some(asr) = &self.asr {
                 asr.send(AsrCommand::FinishSession {
                     session_id,
@@ -1515,16 +2211,39 @@ impl AppState {
             NSRect::new(NSPoint::new(x, y), NSSize::new(INDICATOR_W, INDICATOR_H)),
             false,
         );
+        self.hud_view
+            .set_contents_scale(target_screen.backingScaleFactor());
     }
 
-    fn show_indicator(&self, mtm: MainThreadMarker) {
-        self.position_indicator(mtm);
-        self.indicator_panel.orderFrontRegardless();
+    fn show_indicator(&mut self, mode: HudMode, mtm: MainThreadMarker) {
+        autoreleasepool(|_| {
+            self.position_indicator(mtm);
+            self.hud_view.begin_show(mode, &self.indicator_panel);
+            self.indicator_panel.orderFrontRegardless();
+            if self.waveform_timer.is_none() {
+                self.start_waveform_timer();
+            }
+        });
     }
 
     fn hide_indicator(&mut self) {
-        self.stop_waveform_timer();
-        self.indicator_panel.orderOut(None);
+        autoreleasepool(|_| {
+            if self.hud_view.begin_dismiss() {
+                if self.waveform_timer.is_none() {
+                    self.start_waveform_timer();
+                }
+            } else {
+                self.finish_hide_indicator();
+            }
+        });
+    }
+
+    fn finish_hide_indicator(&mut self) {
+        autoreleasepool(|_| {
+            self.stop_waveform_timer();
+            self.indicator_panel.orderOut(None);
+            self.hud_view.reset_hidden(&self.indicator_panel);
+        });
     }
 
     fn start_waveform_timer(&mut self) {
@@ -1932,6 +2651,7 @@ impl AppState {
 
     fn shutdown(&mut self) {
         self.stop_audio_pipeline();
+        self.finish_hide_indicator();
         if let Some(t) = self.perm_timer.take() {
             t.invalidate();
         }
@@ -1950,7 +2670,7 @@ impl AppState {
 /// Bridge allowing the audio pump thread to push PCM batches to the ASR worker without touching AppKit state.
 static ASR_CMD_TX: OnceLock<std::sync::mpsc::Sender<AsrCommand>> = OnceLock::new();
 
-fn build_indicator_panel(mtm: MainThreadMarker) -> (Retained<NSPanel>, Retained<WaveformView>) {
+fn build_indicator_panel(mtm: MainThreadMarker) -> (Retained<NSPanel>, Retained<HudView>) {
     let frame = NSRect::new(
         NSPoint::new(0.0, 0.0),
         NSSize::new(INDICATOR_W, INDICATOR_H),
@@ -1968,6 +2688,7 @@ fn build_indicator_panel(mtm: MainThreadMarker) -> (Retained<NSPanel>, Retained<
     panel.setHidesOnDeactivate(false);
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setAlphaValue(0.0);
     panel.setHasShadow(true);
     panel.setLevel(NSPopUpMenuWindowLevel);
     panel.setCollectionBehavior(
@@ -1977,19 +2698,12 @@ fn build_indicator_panel(mtm: MainThreadMarker) -> (Retained<NSPanel>, Retained<
     );
     panel.setIgnoresMouseEvents(true);
 
-    let bg = HudBackgroundView::new(mtm, frame);
-    let waveform = WaveformView::new(
-        mtm,
-        NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            NSSize::new(INDICATOR_W, INDICATOR_H),
-        ),
-    );
-    bg.addSubview(&waveform);
+    let hud_view = HudView::new(mtm, frame);
+    hud_view.set_contents_scale(panel.backingScaleFactor());
 
-    panel.setContentView(Some(&bg));
+    panel.setContentView(Some(&hud_view));
     panel.orderOut(None);
-    (panel, waveform)
+    (panel, hud_view)
 }
 
 fn show_missing_permissions_alert(mtm: MainThreadMarker, missing_ax: bool, missing_mic: bool) {
@@ -2045,7 +2759,7 @@ pub fn run() {
         }
     }
 
-    let (indicator_panel, waveform_view) = build_indicator_panel(mtm);
+    let (indicator_panel, hud_view) = build_indicator_panel(mtm);
 
     // Spawn the ASR worker and expose its cloneable sender so the audio pump thread
     // pushes PCM batches directly with zero extra hops.
@@ -2075,7 +2789,7 @@ pub fn run() {
         handler,
         status_item,
         indicator_panel,
-        waveform_view,
+        hud_view,
         lang_window: None,
         config,
         asr: Some(asr),
@@ -2384,5 +3098,133 @@ mod tests {
                 reason: "silence",
             })
         );
+    }
+
+    #[test]
+    fn hud_appear_dismiss_and_retrigger_curves() {
+        let mut anim = HudAnimState::new();
+        let t0 = Instant::now();
+        anim.begin_show(HudMode::Listening, t0);
+        let s0 = anim.snapshot();
+        assert!(s0.visible);
+        assert_eq!(s0.alpha, 0.0);
+        assert!((s0.scale - HUD_APPEAR_START_SCALE as f64).abs() < 1e-5);
+
+        let mut now = t0;
+        let mut s = s0;
+        for _ in 0..4 {
+            now += Duration::from_millis(40);
+            s = anim.advance(0.0, now);
+        }
+        assert!(s.visible);
+        assert!((s.alpha - 1.0).abs() < 1e-5);
+        assert!((s.scale - 1.0).abs() < 1e-5);
+
+        // Retrigger mid-dismiss preserves partial alpha/scale rather than flashing from 0.
+        assert!(anim.begin_dismiss(now));
+        now += Duration::from_millis(30);
+        let mid = anim.advance(0.0, now);
+        assert!(mid.visible);
+        assert!(mid.alpha > 0.0 && mid.alpha < 1.0);
+        assert!(mid.scale > HUD_DISMISS_END_SCALE as f64 && mid.scale < 1.0);
+
+        anim.begin_show(HudMode::HandsFree, now);
+        let resumed = anim.snapshot();
+        assert!((resumed.alpha - mid.alpha).abs() < 1e-5);
+        assert!((resumed.scale - mid.scale).abs() < 1e-5);
+
+        // Complete dismiss hides the HUD cleanly.
+        assert!(anim.begin_dismiss(now));
+        let mut last = resumed;
+        for _ in 0..5 {
+            now += Duration::from_millis(25);
+            last = anim.advance(0.0, now);
+        }
+        assert!(!last.visible);
+        assert_eq!(last.alpha, 0.0);
+        assert!(!anim.begin_dismiss(now));
+    }
+
+    #[test]
+    fn hud_four_stages_idle_speaking_pause_transcribing_and_hands_free() {
+        let mut anim = HudAnimState::new();
+        let mut now = Instant::now();
+        anim.begin_show(HudMode::Listening, now);
+        let mut s = anim.snapshot();
+
+        // 1. Idle: tight centered Dust Orb, cool #8cc4ff palette, cursor hidden.
+        assert_eq!(anim.stage, HudStage::Idle);
+        assert!(s.primary_color[2] > s.primary_color[0]);
+        assert_eq!(s.cursor_opacity, 0.0);
+        let idle_spread: f64 = s
+            .particles
+            .iter()
+            .map(|p| (p.x - INDICATOR_W / 2.0).abs())
+            .sum::<f64>()
+            / HUD_PARTICLE_COUNT as f64;
+        assert!(idle_spread < 6.0);
+
+        // 2. Speaking: expands wide across the pill with higher vertical energy and opacity.
+        for _ in 0..18 {
+            now += Duration::from_millis(16);
+            s = anim.advance(0.09, now);
+        }
+        assert_eq!(anim.stage, HudStage::Speaking);
+        let speak_x_spread: f64 = s
+            .particles
+            .iter()
+            .map(|p| (p.x - INDICATOR_W / 2.0).abs())
+            .sum::<f64>()
+            / HUD_PARTICLE_COUNT as f64;
+        let speak_y_spread: f64 = s
+            .particles
+            .iter()
+            .map(|p| (p.y - INDICATOR_H / 2.0).abs())
+            .sum::<f64>()
+            / HUD_PARTICLE_COUNT as f64;
+        let speak_opacity: f32 =
+            s.particles.iter().map(|p| p.opacity).sum::<f32>() / HUD_PARTICLE_COUNT as f32;
+        assert!(speak_x_spread > idle_spread * 1.6);
+        assert!(speak_y_spread > 2.0);
+        assert!(s.cursor_opacity < 0.01);
+
+        // 3. Pause: after brief silence post-speech, particles flatten and dim into a hushed line.
+        for _ in 0..55 {
+            now += Duration::from_millis(16);
+            s = anim.advance(0.0, now);
+        }
+        assert_eq!(anim.stage, HudStage::Pause);
+        let pause_y_spread: f64 = s
+            .particles
+            .iter()
+            .map(|p| (p.y - INDICATOR_H / 2.0).abs())
+            .sum::<f64>()
+            / HUD_PARTICLE_COUNT as f64;
+        let pause_opacity: f32 =
+            s.particles.iter().map(|p| p.opacity).sum::<f32>() / HUD_PARTICLE_COUNT as f32;
+        assert!(pause_y_spread < 1.2);
+        assert!(pause_opacity < speak_opacity * 0.65);
+        assert!(s.cursor_opacity < 0.01);
+
+        // Hands-Free shifts particle tint smoothly toward warm amber-peach/rose-lavender.
+        anim.set_mode(HudMode::HandsFree);
+        for _ in 0..25 {
+            now += Duration::from_millis(16);
+            s = anim.advance(0.05, now);
+        }
+        assert_eq!(anim.stage, HudStage::Speaking);
+        assert!(s.primary_color[0] > s.primary_color[2]);
+
+        // 4. Transcribing: cursor fades in and dust funnels rightward while keeping Hands-Free tint.
+        anim.set_mode(HudMode::Processing);
+        for _ in 0..30 {
+            now += Duration::from_millis(16);
+            s = anim.advance(0.0, now);
+        }
+        assert_eq!(anim.stage, HudStage::Transcribing);
+        assert!(s.primary_color[0] > s.primary_color[2]);
+        assert!(s.cursor_opacity > 0.65);
+        let mean_x: f64 = s.particles.iter().map(|p| p.x).sum::<f64>() / HUD_PARTICLE_COUNT as f64;
+        assert!(mean_x > INDICATOR_W / 2.0);
     }
 }

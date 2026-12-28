@@ -5,12 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and vers
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-28
+
 ### Added
+- **Auto Punctuation** menu toggle (`config.auto_punctuation`, default `true`): when disabled, removes unprotected word/sentence-ending `,` and `.` across all apps while preserving `?`, `!`, decimals, thousands separators, filenames/dotfiles, URLs, ellipses, and punctuation from `dictionary.toml` `[replacements]`.
 - Language-aware filler exclusion: `"um"` is preserved for German (`de`) and Portuguese (`pt`), including regional BCP-47 subtags (`de-*`, `pt-*`).
 - Keyboard-layout-aware `Cmd+V` keycode resolution via `Carbon`/`HIToolbox` (`UCKeyTranslate`) on the main thread with full `UCKeyboardLayout` bounds/format validation before any FFI call and an injectable resolver on `TypeWorker` so unit tests never call TIS APIs.
 - Pinned `TelegramMessenger/TinyASR` Hugging Face commit (`7a22af6ecb5b28aab96afb92be6b528b079a4d7d`) and streaming `CommonCrypto` SHA-256 verification for all 37 `.tzf.gz` archives and `silero_vad.onnx.gz` before decompression (leaving any existing installed pack untouched on mismatch).
 
 ### Changed
+- Redesigned the floating HUD pill (`src/hud.rs`) into a `68×24 pt` `#0f1020` CoreAnimation **Dust Orb / Settling Dust** capsule with four distinct stages (`Idle` breathing orb, `Speaking` RMS-reactive scatter, `Pause` suspended dimmed ribbon, and `Transcribing` dust funneling into an I-beam cursor), subtle Hands-Free amber-peach / rose-lavender tint shift, `120 ms` appear / `100 ms` dismiss curves, and `autoreleasepool`-wrapped timer ticks (`0.0%` idle CPU).
 - Hardened stutter removal: enabled only for `en` and `en-*` (disabled when `language_code` is `None` or non-English, preserving Hindi/Telugu reduplication and German/French repeats), stops collapsing across punctuation (`,`, `;`, `:`, dashes, etc.) and removed fillers, and preserves valid English repeats (`had`, `that`, `very`, `no`, `really`, `so`, `bye`).
 - Modifier-aware `Escape` cancellation: `Shift+Escape`, `Control+Escape`, and `Command+Escape` now pass through to the focused app without cancelling active dictation (`Option+Escape` remains allowed during push-to-talk).
 - Gated `UtteranceTrace` (`src/diag.rs`) and `[hush-timing]` (`src/asr.rs`) `stderr` output behind `HUSH_DIAG=1` (silent by default).
@@ -20,6 +24,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and vers
 - Removed the **Typing Speed** menu submenu, `TypingSpeed` enum, and `typing_speed` config key (existing `config.toml` files containing `typing_speed` continue to load cleanly without resetting other settings).
 
 ### Fixed
+- Cleaned stray unmatched closing quotes (curly `’`/`”` and straight `'`,`"`) and double-stop endings (`.’.`, `.”.`, `.'.`, `.".`) while preserving matched quote pairs and word-internal apostrophes.
+- Fixed Telugu-only (`U+0C00..=U+0C7F`) anusvara (`ం`) romanization to emit `m` before `ల`, `వ`, `ర`, `స`, `ష`, `శ`, and `హ` (e.g., `ప్రపంచంలో` → `prapanchamlo`, `లోకంలోనే` → `lokamlone`), leaving other consonants and languages unchanged.
+- Stopped Pass 1 inline punctuation spacing cleanup from trimming spaces before leading-dot tokens such as `.5` and `.env`.
 - Added `EnvironmentVariables.MallocLargeCache = "0"` to generated `~/Library/LaunchAgents/com.saikumargudelly.hush.plist` and automatically upgrade existing LaunchAgent plists missing it at startup (preserving `ProgramArguments`).
 - Capped `ActiveSession::utterance_pcm` at `MAX_UTTERANCE_SECS = 120` (`1,920,000` `f32` samples / ~7.7 MB) using a dedicated `AsrEvent::MaxLengthStop` event that finishes both push-to-talk and hands-free sessions immediately, resets the hotkey state so a later release never finishes twice, and never presses `Return`.
 

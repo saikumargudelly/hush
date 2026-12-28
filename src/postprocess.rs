@@ -238,6 +238,7 @@ impl PostProcessor {
         let remove_stutters =
             opts.remove_fillers && is_english_language(opts.language_code.as_deref());
         self.scratch.clear();
+        let mut protected_ranges: Vec<(usize, usize)> = Vec::new();
         let mut cap_next = false;
         let mut after_filler = false;
         let mut prev_word_range: Option<(usize, usize)> = None;
@@ -325,10 +326,14 @@ impl PostProcessor {
                                 || should_capitalize_replacement(source, repl));
                         cap_next = false;
                         after_filler = false;
+                        let repl_start = self.scratch.len();
                         if should_cap {
                             push_capitalized(&mut self.scratch, repl);
                         } else {
                             self.scratch.push_str(repl);
+                        }
+                        if !opts.auto_punctuation {
+                            protected_ranges.push((repl_start, self.scratch.len()));
                         }
                         prev_word_range = None;
                     }
@@ -359,22 +364,41 @@ impl PostProcessor {
         while self.scratch.ends_with(' ') {
             self.scratch.pop();
         }
+        if let Some((_, last_end)) = protected_ranges.last_mut() {
+            *last_end = (*last_end).min(self.scratch.len());
+        }
 
-        let after_pass1 = if opts.romanize_output && has_romanizable_chars(&self.scratch) {
-            self.romanize_scratch = romanize_text(&self.scratch, opts.language_code.as_deref());
-            &self.romanize_scratch
+        let cleaned = if !opts.auto_punctuation && !protected_ranges.is_empty() {
+            let tagged = build_tagged_chars(
+                &self.scratch,
+                &protected_ranges,
+                opts.romanize_output,
+                opts.language_code.as_deref(),
+            );
+            clean_quotes_and_auto_punct(&tagged, true)
         } else {
-            &self.scratch
+            let after_pass1 = if opts.romanize_output && has_romanizable_chars(&self.scratch) {
+                self.romanize_scratch = romanize_text(&self.scratch, opts.language_code.as_deref());
+                &self.romanize_scratch
+            } else {
+                &self.scratch
+            };
+            if !opts.auto_punctuation || after_pass1.contains(['’', '”', '\'', '"']) {
+                let tagged: Vec<(char, bool)> = after_pass1.chars().map(|ch| (ch, false)).collect();
+                clean_quotes_and_auto_punct(&tagged, !opts.auto_punctuation)
+            } else {
+                after_pass1.to_string()
+            }
         };
 
         if self.regex_set.is_empty() {
-            return after_pass1.to_string();
+            return cleaned;
         }
-        let matches = self.regex_set.matches(after_pass1);
+        let matches = self.regex_set.matches(&cleaned);
         if !matches.matched_any() {
-            return after_pass1.to_string();
+            return cleaned;
         }
-        let mut current = Cow::Borrowed(after_pass1);
+        let mut current = Cow::Owned(cleaned);
         for idx in matches.iter() {
             let rule = &self.regex_rules[idx];
             if let Cow::Owned(replaced) = rule.regex.replace_all(&current, rule.replace.as_str()) {
@@ -407,12 +431,25 @@ fn ensure_dictionary_file_at(path: &Path) {
     let _ = fs::write(path, STARTER_DICTIONARY);
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PostProcessOptions {
     pub remove_fillers: bool,
     pub romanize_output: bool,
+    pub auto_punctuation: bool,
     pub language_code: Option<String>,
     pub bundle_id: Option<String>,
+}
+
+impl Default for PostProcessOptions {
+    fn default() -> Self {
+        Self {
+            remove_fillers: false,
+            romanize_output: false,
+            auto_punctuation: true,
+            language_code: None,
+            bundle_id: None,
+        }
+    }
 }
 
 pub fn is_chat_app(bundle_id: Option<&str>) -> bool {
@@ -555,11 +592,19 @@ fn push_unmatched(
                 out.push(' ');
             }
         } else if is_space_trimmed_punct(ch) {
+            let is_leading_dot = ch == '.'
+                && (out.ends_with(' ') || out.ends_with('\n'))
+                && slice[i..]
+                    .chars()
+                    .next()
+                    .is_some_and(|nc| nc.is_ascii_alphanumeric());
             if out.is_empty() && *after_filler && matches!(ch, ',' | ';' | ':') {
                 continue;
             }
-            while out.ends_with(' ') {
-                out.pop();
+            if !is_leading_dot {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
             }
             if *after_filler {
                 if matches!(ch, '.' | '!' | '?') {
@@ -612,6 +657,237 @@ fn is_plain_lowercase(replacement: &str) -> bool {
 
 fn should_capitalize_replacement(source: &str, replacement: &str) -> bool {
     source.chars().next().is_some_and(char::is_uppercase) && is_plain_lowercase(replacement)
+}
+
+fn is_sentence_end_mark(ch: char) -> bool {
+    matches!(ch, '.' | '?' | '!' | '…')
+}
+
+fn is_word_or_url_neighbor(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '/')
+}
+
+fn is_word_internal_apostrophe(chars: &[(char, bool)], i: usize) -> bool {
+    let prev = i.checked_sub(1).map(|j| chars[j].0);
+    let next = chars.get(i + 1).map(|&(c, _)| c);
+    prev.is_some_and(char::is_alphanumeric) && next.is_some_and(char::is_alphanumeric)
+}
+
+fn is_opening_straight_quote(chars: &[(char, bool)], i: usize) -> bool {
+    let prev = i.checked_sub(1).map(|j| chars[j].0);
+    let next = chars.get(i + 1).map(|&(c, _)| c);
+    let prev_allows_open = prev.is_none_or(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | '[' | '{' | '—' | '–' | '-' | '‘' | '“' | '\'' | '"'
+            )
+    });
+    let next_is_body = next.is_some_and(|c| {
+        c.is_alphanumeric() || matches!(c, '(' | '[' | '{' | '\'' | '"' | '‘' | '“')
+    });
+    prev_allows_open && next_is_body
+}
+
+fn build_tagged_chars(
+    text: &str,
+    protected_ranges: &[(usize, usize)],
+    romanize: bool,
+    lang_code: Option<&str>,
+) -> Vec<(char, bool)> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let push_seg = |dst: &mut Vec<(char, bool)>, seg: &str, protected: bool| {
+        if romanize && has_romanizable_chars(seg) {
+            dst.extend(
+                romanize_text(seg, lang_code)
+                    .chars()
+                    .map(|c| (c, protected)),
+            );
+        } else {
+            dst.extend(seg.chars().map(|c| (c, protected)));
+        }
+    };
+    for &(start, end) in protected_ranges {
+        if start > cursor {
+            push_seg(&mut out, &text[cursor..start], false);
+        }
+        if end > start {
+            push_seg(&mut out, &text[start..end], true);
+        }
+        cursor = end.max(cursor);
+    }
+    if cursor < text.len() {
+        push_seg(&mut out, &text[cursor..], false);
+    }
+    out
+}
+
+fn should_keep_auto_punct(chars: &[(char, bool)], i: usize) -> bool {
+    let (ch, protected) = chars[i];
+    if protected {
+        return true;
+    }
+    let prev = i.checked_sub(1).map(|j| chars[j]);
+    let next = chars.get(i + 1).copied();
+    let prev_c = prev.map(|(c, _)| c);
+    let next_c = next.map(|(c, _)| c);
+    match ch {
+        ',' => {
+            prev_c.is_some_and(|c| c.is_ascii_digit()) && next_c.is_some_and(|c| c.is_ascii_digit())
+        }
+        '.' => {
+            // Keep unprotected ellipses / dot runs (e.g. "...", ".."), never merging with a protected replacement dot.
+            if prev == Some(('.', false)) || next == Some(('.', false)) {
+                return true;
+            }
+            // Keep leading decimals / dotfiles (e.g. ".5", "-.25", "$.99", ".env").
+            if next_c.is_some_and(|c| c.is_ascii_digit())
+                && prev_c.is_none_or(|c| {
+                    c.is_whitespace() || matches!(c, '(' | '[' | '{' | '-' | '+' | '$')
+                })
+            {
+                return true;
+            }
+            if next_c.is_some_and(|c| c.is_ascii_alphabetic())
+                && prev_c.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '/'))
+            {
+                return true;
+            }
+            // Keep decimals, filenames, URLs, and dotted identifiers.
+            prev_c.is_some_and(is_word_or_url_neighbor)
+                && next_c.is_some_and(is_word_or_url_neighbor)
+        }
+        _ => true,
+    }
+}
+
+fn clean_quotes_and_auto_punct(chars: &[(char, bool)], strip_punct: bool) -> String {
+    let mut step_a: Vec<(char, bool)> = Vec::with_capacity(chars.len());
+    let mut single_open = 0usize;
+    let mut double_open = 0usize;
+    let mut ascii_sq_open = 0usize;
+    let mut ascii_dq_open = 0usize;
+    let mut dropped_close_quote = false;
+
+    for (i, &(ch, protected)) in chars.iter().enumerate() {
+        if protected {
+            if ch == '‘' {
+                single_open += 1;
+            } else if ch == '“' {
+                double_open += 1;
+            } else if ch == '’' && !is_word_internal_apostrophe(chars, i) {
+                single_open = single_open.saturating_sub(1);
+            } else if ch == '”' {
+                double_open = double_open.saturating_sub(1);
+            } else if ch == '\'' && !is_word_internal_apostrophe(chars, i) {
+                if is_opening_straight_quote(chars, i) {
+                    ascii_sq_open += 1;
+                } else {
+                    ascii_sq_open = ascii_sq_open.saturating_sub(1);
+                }
+            } else if ch == '"' {
+                if is_opening_straight_quote(chars, i) {
+                    ascii_dq_open += 1;
+                } else {
+                    ascii_dq_open = ascii_dq_open.saturating_sub(1);
+                }
+            }
+            dropped_close_quote = false;
+            step_a.push((ch, true));
+            continue;
+        }
+        match ch {
+            '‘' => {
+                single_open += 1;
+                dropped_close_quote = false;
+                step_a.push((ch, false));
+            }
+            '“' => {
+                double_open += 1;
+                dropped_close_quote = false;
+                step_a.push((ch, false));
+            }
+            '’' | '\'' if is_word_internal_apostrophe(chars, i) => {
+                dropped_close_quote = false;
+                step_a.push((ch, false));
+            }
+            '’' => {
+                if single_open > 0 {
+                    single_open -= 1;
+                    dropped_close_quote = false;
+                    step_a.push((ch, false));
+                } else {
+                    dropped_close_quote = true;
+                }
+            }
+            '”' => {
+                if double_open > 0 {
+                    double_open -= 1;
+                    dropped_close_quote = false;
+                    step_a.push((ch, false));
+                } else {
+                    dropped_close_quote = true;
+                }
+            }
+            '\'' => {
+                if is_opening_straight_quote(chars, i) {
+                    ascii_sq_open += 1;
+                    dropped_close_quote = false;
+                    step_a.push((ch, false));
+                } else if ascii_sq_open > 0 {
+                    ascii_sq_open -= 1;
+                    dropped_close_quote = false;
+                    step_a.push((ch, false));
+                } else {
+                    dropped_close_quote = true;
+                }
+            }
+            '"' => {
+                if is_opening_straight_quote(chars, i) {
+                    ascii_dq_open += 1;
+                    dropped_close_quote = false;
+                    step_a.push((ch, false));
+                } else if ascii_dq_open > 0 {
+                    ascii_dq_open -= 1;
+                    dropped_close_quote = false;
+                    step_a.push((ch, false));
+                } else {
+                    dropped_close_quote = true;
+                }
+            }
+            '.' if dropped_close_quote
+                && step_a
+                    .last()
+                    .is_some_and(|&(prev, _)| is_sentence_end_mark(prev)) =>
+            {
+                dropped_close_quote = false;
+            }
+            '.' if matches!(step_a.last(), Some(&('’' | '”' | '\'' | '"', _)))
+                && step_a.len() >= 2
+                && is_sentence_end_mark(step_a[step_a.len() - 2].0) =>
+            {
+                dropped_close_quote = false;
+            }
+            _ => {
+                dropped_close_quote = false;
+                step_a.push((ch, false));
+            }
+        }
+    }
+
+    if !strip_punct {
+        return step_a.into_iter().map(|(c, _)| c).collect();
+    }
+
+    let mut out = String::with_capacity(step_a.len());
+    for (i, &(ch, _)) in step_a.iter().enumerate() {
+        if matches!(ch, ',' | '.') && !should_keep_auto_punct(&step_a, i) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Strip a single trailing `.` on single-sentence dictations (leaving `...`, `!`, `?`, and multi-sentence text intact).
@@ -1038,6 +1314,7 @@ mod tests {
         let on = PostProcessOptions {
             remove_fillers: true,
             romanize_output: true,
+            auto_punctuation: true,
             language_code: Some("te".into()),
             bundle_id: None,
         };
@@ -1050,6 +1327,129 @@ mod tests {
             ..on
         };
         assert_eq!(proc.process("నమస్కారం", &off), "నమస్కారం");
+    }
+
+    #[test]
+    fn stray_quotes_and_double_stops_are_cleaned_preserving_matched_quotes_and_apostrophes() {
+        let mut proc = PostProcessor::default();
+        let on = PostProcessOptions {
+            remove_fillers: true,
+            romanize_output: true,
+            auto_punctuation: true,
+            language_code: Some("te".into()),
+            bundle_id: None,
+        };
+
+        // Exact user example (native Telugu and already-romanized).
+        assert_eq!(
+            proc.process("రాముడంతటి గొప్పవాడు ఈ ప్రపంచంలో లేనే లేడు.’.", &on),
+            "raamudantati goppavaadu ee prapanchamlo lene ledu."
+        );
+        assert_eq!(
+            proc.process("Raamudantati goppavaadu ee prapanchanlo lene ledu.’.", &on),
+            "Raamudantati goppavaadu ee prapanchanlo lene ledu."
+        );
+        // Literal double-stop patterns with curly and straight ASCII closing quotes.
+        assert_eq!(proc.process("Hello.’.", &on), "Hello.");
+        assert_eq!(proc.process("Hello.”.", &on), "Hello.");
+        assert_eq!(proc.process("Hello.'.", &on), "Hello.");
+        assert_eq!(proc.process("Hello.\".", &on), "Hello.");
+        assert_eq!(
+            proc.process("Raamalakshmana ante annadammulu ee lokamlone ler.'.", &on),
+            "Raamalakshmana ante annadammulu ee lokamlone ler."
+        );
+        assert_eq!(
+            proc.process(
+                "raamudu seeta ante aadarsha dampatulu illu kondalu lene leru.'.",
+                &on
+            ),
+            "raamudu seeta ante aadarsha dampatulu illu kondalu lene leru."
+        );
+        assert_eq!(proc.process("Hello.’", &on), "Hello.");
+        assert_eq!(proc.process("Hello.'", &on), "Hello.");
+        assert_eq!(proc.process("Hello?”", &on), "Hello?");
+        assert_eq!(proc.process("Hello?’.", &on), "Hello?");
+        assert_eq!(proc.process("Wait...’.", &on), "Wait...");
+        assert_eq!(proc.process("Wait...'.", &on), "Wait...");
+
+        // Matched opening/closing quotes (curly and straight) stay intact; redundant trailing '.' collapses.
+        assert_eq!(proc.process("She said “hello.”", &on), "She said “hello.”");
+        assert_eq!(proc.process("She said “hello”.", &on), "She said “hello”.");
+        assert_eq!(proc.process("She said “hello.”.", &on), "She said “hello.”");
+        assert_eq!(
+            proc.process("She said \"hello.\".", &on),
+            "She said \"hello.\""
+        );
+        assert_eq!(
+            proc.process("He said 'don't go'.", &on),
+            "He said 'don't go'."
+        );
+        assert_eq!(
+            proc.process("He said ‘don’t go’.", &on),
+            "He said ‘don’t go’."
+        );
+
+        // Word-internal apostrophes (curly and straight) are never removed.
+        assert_eq!(
+            proc.process("Don’t worry, it’s fine.", &on),
+            "Don’t worry, it’s fine."
+        );
+        assert_eq!(
+            proc.process("Don't worry, it’s o’clock.’", &on),
+            "Don't worry, it’s o’clock."
+        );
+    }
+
+    #[test]
+    fn auto_punctuation_off_strips_word_and_sentence_commas_and_periods_safely() {
+        let mut proc = PostProcessor::from_toml(
+            r#"
+            [replacements]
+            "dr smith" = "Dr. Smith"
+            "corp" = "Acme, Inc."
+            "#,
+        )
+        .unwrap();
+        let off = PostProcessOptions {
+            remove_fillers: true,
+            romanize_output: true,
+            auto_punctuation: false,
+            language_code: Some("te".into()),
+            bundle_id: Some("com.apple.mail".into()),
+        };
+
+        // User example with Auto Punctuation off (in non-chat app too).
+        assert_eq!(
+            proc.process("రాముడంతటి గొప్పవాడు ఈ ప్రపంచంలో లేనే లేడు.’.", &off),
+            "raamudantati goppavaadu ee prapanchamlo lene ledu"
+        );
+        // Word/sentence commas and periods stripped; ? and ! kept.
+        assert_eq!(
+            proc.process("Hello, world. Are you sure? Yes, really!", &off),
+            "Hello world Are you sure? Yes really!"
+        );
+        assert_eq!(proc.process("She said “hello.”.", &off), "She said “hello”");
+        // Decimals, thousands separators, filenames, URLs, and ellipses preserved.
+        assert_eq!(
+            proc.process(
+                "Cost is 1,000.50, or .5, see src/hud.rs, .env, and https://example.com/a.b?x=1.2.",
+                &off
+            ),
+            "Cost is 1,000.50 or .5 see src/hud.rs .env and https://example.com/a.b?x=1.2"
+        );
+        assert_eq!(proc.process("Wait... really.", &off), "Wait... really");
+        assert_eq!(proc.process("Wait...’.", &off), "Wait...");
+        assert_eq!(proc.process("Edit README.md.", &off), "Edit README.md");
+        assert_eq!(proc.process("1,000, done.", &off), "1,000 done");
+        // Punctuation from dictionary.toml replacements preserved; adjacent unprotected '.' removed.
+        assert_eq!(
+            proc.process("Ask dr smith, at corp.", &off),
+            "Ask Dr. Smith at Acme, Inc."
+        );
+        // Spoken newline strips preceding '.' cleanly when Auto Punctuation is off.
+        assert_eq!(proc.process("hello. new line world.", &off), "hello\nworld");
+        // Word-internal apostrophes still kept.
+        assert_eq!(proc.process("Don’t stop, wait.", &off), "Don’t stop wait");
     }
 
     #[test]

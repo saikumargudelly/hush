@@ -27,6 +27,7 @@ Serialized by `src/models_manifest.rs` using `toml::to_string_pretty`. Missing f
 | `auto_enter_on_silence` | `bool` | `true` | Press `Return` after hands-free Silero VAD auto-stop when text is non-empty. |
 | `remove_fillers` | `bool` | `true` | Remove fillers (`"um"` preserved for `de`/`pt`), English-only stutters (`en`/`en-*`, preserving `had`, `that`, `very`, `no`, `really`, `so`, `bye` and punctuation/filler boundaries), and normalize sentence-start capitalization (outside terminals/IDEs). |
 | `romanize_output` | `bool` | `true` | Enable Tier 1 Latin transliteration. Accepts legacy TOML alias `romanize_telugu`. |
+| `auto_punctuation` | `bool` | `true` | Keep ASR-emitted commas and full stops. When `false`, strips word/sentence `,` and `.` in all apps while preserving `?`, `!`, decimals, thousands separators, filenames, URLs, ellipses, and `dictionary.toml` replacement punctuation. |
 | `paste_fallback_chars` | `usize` | `120` | Final-emission char threshold for transient `Cmd+V` paste fallback (`0` disables). |
 
 Unknown keys (such as the removed `typing_speed` key from earlier configs) are ignored by `serde` without resetting other settings.
@@ -39,6 +40,7 @@ installed_packs = ["en-ru-uk.tzf", "ta-te-kn-ml.tzf"]
 auto_enter_on_silence = true
 remove_fillers = true
 romanize_output = true
+auto_punctuation = true
 paste_fallback_chars = 120
 ```
 
