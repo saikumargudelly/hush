@@ -33,9 +33,9 @@ use crate::inject::{
     needs_leading_space,
 };
 use crate::models_manifest::{
-    AppConfig, DownloadProgress, DownloadStage, LANGUAGES, TypingSpeed, VAD_LOCAL_FILE,
-    VAD_PACK_BYTES, deduplicate_packs_for_download, download_selected_languages, find_language,
-    format_mb, installed_languages_in, is_language_installed_in, is_pack_installed_in, load_config,
+    AppConfig, DownloadProgress, DownloadStage, LANGUAGES, VAD_LOCAL_FILE, VAD_PACK_BYTES,
+    deduplicate_packs_for_download, download_selected_languages, find_language, format_mb,
+    installed_languages_in, is_language_installed_in, is_pack_installed_in, load_config,
     models_dir, remove_pack, save_config, total_download_bytes,
 };
 use crate::postprocess::{PostProcessOptions, ensure_dictionary_file, is_terminal_or_ide};
@@ -586,23 +586,6 @@ define_class!(
             }
         }
 
-        #[unsafe(method(onSelectTypingSpeed:))]
-        fn on_select_typing_speed(&self, sender: &NSMenuItem) {
-            if let Some(mtm) = MainThreadMarker::new() {
-                let speed = TypingSpeed::from_u8(sender.tag() as u8);
-                APP_STATE.with(|slot| {
-                    if let Some(state) = slot.borrow_mut().as_mut() {
-                        state.config.typing_speed = speed;
-                        if let Some(typer) = &state.typer {
-                            typer.set_typing_speed(speed);
-                        }
-                        let _ = save_config(&state.config);
-                        state.rebuild_menu(mtm);
-                    }
-                });
-            }
-        }
-
         #[unsafe(method(onToggleLaunchAtLogin:))]
         fn on_toggle_launch_at_login(&self, _sender: Option<&AnyObject>) {
             if let Some(mtm) = MainThreadMarker::new() {
@@ -932,39 +915,6 @@ impl AppState {
             NSControlStateValueOff
         });
         menu.addItem(&romanize_item);
-
-        let speed_menu = NSMenu::new(mtm);
-        speed_menu.setAutoenablesItems(false);
-        for speed in TypingSpeed::ALL {
-            let item = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    mtm.alloc(),
-                    &NSString::from_str(speed.label()),
-                    Some(sel!(onSelectTypingSpeed:)),
-                    &NSString::from_str(""),
-                )
-            };
-            item.setTag(speed.as_u8() as isize);
-            unsafe {
-                item.setTarget(Some(&*self.handler));
-            }
-            item.setState(if self.config.typing_speed == speed {
-                NSControlStateValueOn
-            } else {
-                NSControlStateValueOff
-            });
-            speed_menu.addItem(&item);
-        }
-        let speed_parent = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                mtm.alloc(),
-                &NSString::from_str("Typing Speed"),
-                None,
-                &NSString::from_str(""),
-            )
-        };
-        speed_parent.setSubmenu(Some(&speed_menu));
-        menu.addItem(&speed_parent);
 
         let launch_login_item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -2085,11 +2035,10 @@ pub fn run() {
     let status_item =
         NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = status_item.button(mtm) {
-        if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str("waveform"),
-            Some(&NSString::from_str("Hush")),
-        ) {
+        if let Some(img) = NSImage::imageNamed(&NSString::from_str("MenuBarIconTemplate")) {
+            img.setSize(NSSize::new(18.0, 18.0));
             img.setTemplate(true);
+            img.setAccessibilityDescription(Some(&NSString::from_str("Hush")));
             button.setImage(Some(&img));
         } else {
             button.setTitle(&NSString::from_str("Hush"));
@@ -2107,7 +2056,7 @@ pub fn run() {
     let mut config = load_config();
     let asr = AsrWorker::spawn(|ev| enqueue_ui_event(UiEvent::Asr(ev)));
     let _ = ASR_CMD_TX.set(asr.sender());
-    let typer = TypeWorker::spawn(config.typing_speed, |session_id, copied| {
+    let typer = TypeWorker::spawn(|session_id, copied| {
         enqueue_ui_event(UiEvent::FocusLost { session_id, copied });
     });
     typer.set_paste_fallback_chars(config.paste_fallback_chars);

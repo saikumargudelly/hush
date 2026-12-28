@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSWo
 use objc2_foundation::{NSArray, NSData, NSString};
 
 use crate::diag::UtteranceTrace;
-use crate::models_manifest::{DEFAULT_PASTE_FALLBACK_CHARS, TypingSpeed};
+use crate::models_manifest::DEFAULT_PASTE_FALLBACK_CHARS;
 use crate::postprocess::is_chat_app;
 
 /// Marker UTI recognized by macOS clipboard managers to skip recording transient pasteboard writes.
@@ -25,6 +25,10 @@ pub const TRANSIENT_PASTEBOARD_TYPE: &str = "org.nspasteboard.TransientType";
 pub const RESTORE_DELAY: Duration = Duration::from_millis(200);
 /// Brief pause after `Cmd+V` so Electron/Chromium editors commit pasted text before `Return`.
 const PASTE_SETTLE_DELAY: Duration = Duration::from_millis(35);
+/// Adaptive per-character `CGEvent` delays `(<=12, 13..=28, >28 pending chars)`.
+const CHAR_DELAY_NORMAL: Duration = Duration::from_millis(16);
+const CHAR_DELAY_MEDIUM: Duration = Duration::from_millis(10);
+const CHAR_DELAY_FAST: Duration = Duration::from_millis(5);
 /// Extra inter-key delay added for Electron/browser apps that drop rapid synthetic events.
 const ELECTRON_EXTRA_KEY_DELAY: Duration = Duration::from_millis(6);
 /// Pacing between synthetic Backspace keystrokes.
@@ -486,25 +490,19 @@ enum TypeJob {
 pub struct TypeWorker {
     tx: Sender<TypeJob>,
     pending_chars: Arc<AtomicUsize>,
-    speed: Arc<AtomicU8>,
     paste_fallback_chars: Arc<AtomicUsize>,
     join: Option<JoinHandle<()>>,
 }
 
 impl TypeWorker {
-    pub fn spawn(
-        initial_speed: TypingSpeed,
-        on_focus_lost: impl Fn(u64, bool) + Send + 'static,
-    ) -> Self {
-        Self::spawn_with_backend(initial_speed, RealTypeBackend { on_focus_lost })
+    pub fn spawn(on_focus_lost: impl Fn(u64, bool) + Send + 'static) -> Self {
+        Self::spawn_with_backend(RealTypeBackend { on_focus_lost })
     }
 
-    fn spawn_with_backend(initial_speed: TypingSpeed, mut backend: impl TypeBackend) -> Self {
+    fn spawn_with_backend(mut backend: impl TypeBackend) -> Self {
         let (tx, rx) = mpsc::channel::<TypeJob>();
         let pending_chars = Arc::new(AtomicUsize::new(0));
         let pending_bg = Arc::clone(&pending_chars);
-        let speed = Arc::new(AtomicU8::new(initial_speed.as_u8()));
-        let speed_bg = Arc::clone(&speed);
         let paste_fallback_chars = Arc::new(AtomicUsize::new(DEFAULT_PASTE_FALLBACK_CHARS));
 
         let join = thread::Builder::new()
@@ -607,9 +605,7 @@ impl TypeWorker {
                                     })
                                     .unwrap_or(0)
                                     .saturating_sub(1);
-                                let cur_speed =
-                                    TypingSpeed::from_u8(speed_bg.load(Ordering::Relaxed));
-                                backend.sleep(char_delay_for_app(rem_total, cur_speed, slow_app));
+                                backend.sleep(char_delay_for_app(rem_total, slow_app));
                             }
                         }
                         TypeJob::Enter {
@@ -649,14 +645,9 @@ impl TypeWorker {
         Self {
             tx,
             pending_chars,
-            speed,
             paste_fallback_chars,
             join: Some(join),
         }
-    }
-
-    pub fn set_typing_speed(&self, speed: TypingSpeed) {
-        self.speed.store(speed.as_u8(), Ordering::Relaxed);
     }
 
     pub fn set_paste_fallback_chars(&self, threshold: usize) {
@@ -771,21 +762,19 @@ fn abort_session(
     backend.on_focus_lost(session_id, copied);
 }
 
-/// Adaptive typing delay keeps short phrases readable while catching up on fast speech.
-fn char_delay(pending: usize, speed: TypingSpeed) -> Duration {
-    let (normal, medium, fast) = speed.delays_ms();
-    let ms = if pending > 28 {
-        fast
+/// Adaptive typing delay keeps short phrases responsive while catching up on longer queues.
+fn char_delay(pending: usize) -> Duration {
+    if pending > 28 {
+        CHAR_DELAY_FAST
     } else if pending > 12 {
-        medium
+        CHAR_DELAY_MEDIUM
     } else {
-        normal
-    };
-    Duration::from_millis(ms)
+        CHAR_DELAY_NORMAL
+    }
 }
 
-fn char_delay_for_app(pending: usize, speed: TypingSpeed, slow_app: bool) -> Duration {
-    let base = char_delay(pending, speed);
+fn char_delay_for_app(pending: usize, slow_app: bool) -> Duration {
+    let base = char_delay(pending);
     if slow_app {
         base + ELECTRON_EXTRA_KEY_DELAY
     } else {
@@ -1127,29 +1116,12 @@ mod tests {
     }
 
     #[test]
-    fn char_delay_uses_adaptive_thresholds_for_all_presets() {
-        assert_eq!(char_delay(0, TypingSpeed::Slow), Duration::from_millis(50));
-        assert_eq!(char_delay(12, TypingSpeed::Slow), Duration::from_millis(50));
-        assert_eq!(char_delay(13, TypingSpeed::Slow), Duration::from_millis(30));
-        assert_eq!(char_delay(28, TypingSpeed::Slow), Duration::from_millis(30));
-        assert_eq!(char_delay(29, TypingSpeed::Slow), Duration::from_millis(16));
-
-        assert_eq!(
-            char_delay(0, TypingSpeed::Natural),
-            Duration::from_millis(32)
-        );
-        assert_eq!(
-            char_delay(13, TypingSpeed::Natural),
-            Duration::from_millis(18)
-        );
-        assert_eq!(
-            char_delay(29, TypingSpeed::Natural),
-            Duration::from_millis(9)
-        );
-
-        assert_eq!(char_delay(0, TypingSpeed::Fast), Duration::from_millis(16));
-        assert_eq!(char_delay(13, TypingSpeed::Fast), Duration::from_millis(10));
-        assert_eq!(char_delay(29, TypingSpeed::Fast), Duration::from_millis(5));
+    fn char_delay_uses_fixed_adaptive_thresholds() {
+        assert_eq!(char_delay(0), Duration::from_millis(16));
+        assert_eq!(char_delay(12), Duration::from_millis(16));
+        assert_eq!(char_delay(13), Duration::from_millis(10));
+        assert_eq!(char_delay(28), Duration::from_millis(10));
+        assert_eq!(char_delay(29), Duration::from_millis(5));
     }
 
     #[test]
@@ -1183,19 +1155,15 @@ mod tests {
     }
 
     #[test]
-    fn type_worker_translates_newlines_and_updates_speed_live() {
+    fn type_worker_translates_newlines_with_fixed_app_pacing() {
         let pid = Arc::new(AtomicI32::new(10));
         let ops = Arc::new(Mutex::new(RecordedOps::default()));
-        let worker = TypeWorker::spawn_with_backend(
-            TypingSpeed::Slow,
-            FakeBackend {
-                pid,
-                switch_after_chars: None,
-                switch_after_backspaces: None,
-                ops: Arc::clone(&ops),
-            },
-        );
-        worker.set_typing_speed(TypingSpeed::Fast);
+        let worker = TypeWorker::spawn_with_backend(FakeBackend {
+            pid,
+            switch_after_chars: None,
+            switch_after_backspaces: None,
+            ops: Arc::clone(&ops),
+        });
         worker.enqueue_diff(
             1,
             0,
@@ -1236,15 +1204,12 @@ mod tests {
     fn type_worker_aborts_mid_chars_and_copies_full_transcript() {
         let pid = Arc::new(AtomicI32::new(100));
         let ops = Arc::new(Mutex::new(RecordedOps::default()));
-        let worker = TypeWorker::spawn_with_backend(
-            TypingSpeed::Slow,
-            FakeBackend {
-                pid: Arc::clone(&pid),
-                switch_after_chars: Some((3, 200)),
-                switch_after_backspaces: None,
-                ops: Arc::clone(&ops),
-            },
-        );
+        let worker = TypeWorker::spawn_with_backend(FakeBackend {
+            pid: Arc::clone(&pid),
+            switch_after_chars: Some((3, 200)),
+            switch_after_backspaces: None,
+            ops: Arc::clone(&ops),
+        });
         let app = Some(ActiveApp {
             pid: 100,
             bundle_id: None,
@@ -1267,15 +1232,12 @@ mod tests {
     fn type_worker_aborts_mid_backspaces_and_drops_replacement_and_enter() {
         let pid = Arc::new(AtomicI32::new(42));
         let ops = Arc::new(Mutex::new(RecordedOps::default()));
-        let worker = TypeWorker::spawn_with_backend(
-            TypingSpeed::Slow,
-            FakeBackend {
-                pid: Arc::clone(&pid),
-                switch_after_chars: None,
-                switch_after_backspaces: Some((1, 99)),
-                ops: Arc::clone(&ops),
-            },
-        );
+        let worker = TypeWorker::spawn_with_backend(FakeBackend {
+            pid: Arc::clone(&pid),
+            switch_after_chars: None,
+            switch_after_backspaces: Some((1, 99)),
+            ops: Arc::clone(&ops),
+        });
         let app = Some(ActiveApp {
             pid: 42,
             bundle_id: None,
@@ -1297,15 +1259,12 @@ mod tests {
     fn type_worker_applies_final_diff_before_enter() {
         let pid = Arc::new(AtomicI32::new(77));
         let ops = Arc::new(Mutex::new(RecordedOps::default()));
-        let worker = TypeWorker::spawn_with_backend(
-            TypingSpeed::Fast,
-            FakeBackend {
-                pid,
-                switch_after_chars: None,
-                switch_after_backspaces: None,
-                ops: Arc::clone(&ops),
-            },
-        );
+        let worker = TypeWorker::spawn_with_backend(FakeBackend {
+            pid,
+            switch_after_chars: None,
+            switch_after_backspaces: None,
+            ops: Arc::clone(&ops),
+        });
         let app = Some(ActiveApp {
             pid: 77,
             bundle_id: None,
@@ -1354,29 +1313,20 @@ mod tests {
             120
         ));
 
-        assert_eq!(
-            char_delay_for_app(0, TypingSpeed::Fast, false),
-            Duration::from_millis(16)
-        );
-        assert_eq!(
-            char_delay_for_app(0, TypingSpeed::Fast, true),
-            Duration::from_millis(22)
-        );
+        assert_eq!(char_delay_for_app(0, false), Duration::from_millis(16));
+        assert_eq!(char_delay_for_app(0, true), Duration::from_millis(22));
     }
 
     #[test]
     fn type_worker_uses_paste_fallback_before_enter_and_respects_focus() {
         let pid = Arc::new(AtomicI32::new(55));
         let ops = Arc::new(Mutex::new(RecordedOps::default()));
-        let worker = TypeWorker::spawn_with_backend(
-            TypingSpeed::Fast,
-            FakeBackend {
-                pid: Arc::clone(&pid),
-                switch_after_chars: None,
-                switch_after_backspaces: None,
-                ops: Arc::clone(&ops),
-            },
-        );
+        let worker = TypeWorker::spawn_with_backend(FakeBackend {
+            pid: Arc::clone(&pid),
+            switch_after_chars: None,
+            switch_after_backspaces: None,
+            ops: Arc::clone(&ops),
+        });
         worker.set_paste_fallback_chars(20);
         let app = Some(ActiveApp {
             pid: 55,
@@ -1409,15 +1359,12 @@ mod tests {
         // Non-final diff in Electron also stays on CGEvent even past the Electron threshold.
         let pid_el = Arc::new(AtomicI32::new(66));
         let ops_el = Arc::new(Mutex::new(RecordedOps::default()));
-        let worker_el = TypeWorker::spawn_with_backend(
-            TypingSpeed::Fast,
-            FakeBackend {
-                pid: pid_el,
-                switch_after_chars: None,
-                switch_after_backspaces: None,
-                ops: Arc::clone(&ops_el),
-            },
-        );
+        let worker_el = TypeWorker::spawn_with_backend(FakeBackend {
+            pid: pid_el,
+            switch_after_chars: None,
+            switch_after_backspaces: None,
+            ops: Arc::clone(&ops_el),
+        });
         worker_el.set_paste_fallback_chars(10);
         let electron_app = Some(ActiveApp {
             pid: 66,
@@ -1438,15 +1385,12 @@ mod tests {
         // Changing PID before final paste aborts without pasting or pressing Enter.
         let pid2 = Arc::new(AtomicI32::new(10));
         let ops2 = Arc::new(Mutex::new(RecordedOps::default()));
-        let worker2 = TypeWorker::spawn_with_backend(
-            TypingSpeed::Fast,
-            FakeBackend {
-                pid: pid2,
-                switch_after_chars: None,
-                switch_after_backspaces: None,
-                ops: Arc::clone(&ops2),
-            },
-        );
+        let worker2 = TypeWorker::spawn_with_backend(FakeBackend {
+            pid: pid2,
+            switch_after_chars: None,
+            switch_after_backspaces: None,
+            ops: Arc::clone(&ops2),
+        });
         worker2.set_paste_fallback_chars(10);
         let expected_app = Some(ActiveApp {
             pid: 99,

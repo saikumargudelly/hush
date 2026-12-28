@@ -6,8 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and vers
 ## [Unreleased]
 
 ### Changed
-- Changed default `typing_speed` from `slow` to `natural`.
 - Gated `UtteranceTrace` (`src/diag.rs`) and `[hush-timing]` (`src/asr.rs`) `stderr` output behind `HUSH_DIAG=1` (silent by default).
+- Fixed `CGEvent` character pacing at `16 / 10 / 5 ms` (previously the `fast` preset), retaining the `+6 ms`/char Electron/browser bump.
+
+### Removed
+- Removed the **Typing Speed** menu submenu, `TypingSpeed` enum, and `typing_speed` config key (existing `config.toml` files containing `typing_speed` continue to load cleanly without resetting other settings).
 
 ### Fixed
 - Added `EnvironmentVariables.MallocLargeCache = "0"` to generated `~/Library/LaunchAgents/com.saikumargudelly.hush.plist` and automatically upgrade existing LaunchAgent plists missing it at startup (preserving `ProgramArguments`).

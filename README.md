@@ -1,3 +1,5 @@
+<img src="assets/logo.png" width="96" height="96" alt="Hush" />
+
 # Hush
 
 Offline native macOS menu-bar dictation powered by Rust and [`tinyasr`](https://crates.io/crates/tinyasr). No cloud API, no bundled models, no Electron.
@@ -10,7 +12,7 @@ Hold **Right Option (`⌥`)** to dictate, release to transcribe and type into th
 - **Silero VAD end-of-turn**: Standalone `silero_vad.onnx` hysteresis tracker (`0.5` on / `0.35` off, 32 ms frames) arms after `320 ms` of speech and auto-stops hands-free dictation after `2.2 s` of silence (optionally pressing `Return`). A separate `120 s` hard recording cap (`AsrEvent::MaxLengthStop`) finishes both push-to-talk and hands-free sessions cleanly without ever pressing `Return`.
 - **94 languages on demand**: Downloads only selected `.tzf.gz` packs from `TelegramMessenger/TinyASR` (37 deduplicated archives) plus `silero_vad.onnx.gz`. Only one pack is kept loaded in RAM at a time.
 - **Tier 1 offline romanization**: Rule-based transliteration (`src/romanize.rs`) to Latin script for Indic/Brahmic (10 Unicode blocks including Telugu/Tenglish and Hindi/Hinglish), Cyrillic, Greek, Georgian, Armenian, Korean Hangul, Japanese Kana, and Ethiopic/Amharic. Togglable from the menu bar.
-- **Safe text injection & typing speeds**: Final-only typing via `CGEvent` Unicode events with live-adjustable `Fast` / `Natural` (default) / `Slow` adaptive presets, `+6 ms`/char pacing for Electron/browser apps, transient `NSPasteboard` + `Cmd+V` fallback at `>= 120` chars (restored after `200 ms`), and mid-utterance focus-loss abort that copies the full transcript to the clipboard.
+- **Safe text injection**: Final-only typing via `CGEvent` Unicode events with fixed adaptive pacing (`16 / 10 / 5 ms`, `+6 ms`/char for Electron/browser apps), transient `NSPasteboard` + `Cmd+V` fallback at `>= 120` chars (restored after `200 ms`), and mid-utterance focus-loss abort that copies the full transcript to the clipboard.
 - **Smart leading space & spoken commands**: Inserts a leading space when dictating after non-whitespace text (except after `( [ { " '` and in terminals/IDEs). Supports `new line` (`\n`) and `new paragraph` (`\n\n`), emitted as `Shift+Return` in chat apps.
 - **Personal dictionary & cleanup**: Precompiled `AhoCorasick` filler/stutter removal, inline punctuation spacing, `[replacements]`, and `RegexSet`-gated `[[regex]]` rules in `dictionary.toml`. Strips trailing periods from single-sentence messages in chat apps.
 - **Zero-idle-cost menu-bar shell**: `LSUIElement` app with a `38×22 pt` caret-tracked waveform pill. The CoreAudio stream is opened only while recording; the 60 fps `NSTimer` is invalidated immediately when idle.
@@ -72,7 +74,7 @@ By default, `./scripts/bundle.sh` checks `HUSH_SIGN_IDENTITY`, then looks for a 
 
 User files live under `~/Library/Application Support/Hush/`:
 
-- **`config.toml`** — App preferences (`active_language`, `installed_packs`, `auto_enter_on_silence`, `remove_fillers`, `romanize_output`, `typing_speed`, `paste_fallback_chars`). Legacy key `romanize_telugu` is accepted as an alias for `romanize_output`.
+- **`config.toml`** — App preferences (`active_language`, `installed_packs`, `auto_enter_on_silence`, `remove_fillers`, `romanize_output`, `paste_fallback_chars`). Legacy key `romanize_telugu` is accepted as an alias for `romanize_output`; removed keys such as `typing_speed` are ignored without resetting other settings.
 - **`dictionary.toml`** — Compiled once at startup (restart Hush after editing). Supports `fillers`, `[replacements]`, and `[[regex]]` entries. Open it via **Open Dictionary…** in the menu bar.
 - **`models/`** — Downloaded `.tzf` language packs and `silero_vad.onnx`.
 

@@ -836,52 +836,6 @@ pub const LANGUAGES: &[LanguageEntry] = &[
     },
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TypingSpeed {
-    Fast,
-    #[default]
-    Natural,
-    Slow,
-}
-
-impl TypingSpeed {
-    pub const ALL: [Self; 3] = [Self::Fast, Self::Natural, Self::Slow];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Fast => "Fast",
-            Self::Natural => "Natural",
-            Self::Slow => "Slow",
-        }
-    }
-
-    pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::Fast => 0,
-            Self::Natural => 1,
-            Self::Slow => 2,
-        }
-    }
-
-    pub const fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::Fast,
-            1 => Self::Natural,
-            _ => Self::Slow,
-        }
-    }
-
-    /// Per-character typing delays `(<=12, 13..=28, >28 pending chars)` in milliseconds.
-    pub const fn delays_ms(self) -> (u64, u64, u64) {
-        match self {
-            Self::Fast => (16, 10, 5),
-            Self::Natural => (32, 18, 9),
-            Self::Slow => (50, 30, 16),
-        }
-    }
-}
-
 pub const DEFAULT_PASTE_FALLBACK_CHARS: usize = 120;
 
 fn default_true() -> bool {
@@ -903,8 +857,6 @@ pub struct AppConfig {
     pub remove_fillers: bool,
     #[serde(default = "default_true", alias = "romanize_telugu")]
     pub romanize_output: bool,
-    #[serde(default)]
-    pub typing_speed: TypingSpeed,
     /// Character threshold for transient `NSPasteboard` + `Cmd+V` fallback (`0` disables).
     #[serde(default = "default_paste_fallback_chars")]
     pub paste_fallback_chars: usize,
@@ -918,7 +870,6 @@ impl Default for AppConfig {
             auto_enter_on_silence: true,
             remove_fillers: true,
             romanize_output: true,
-            typing_speed: TypingSpeed::Natural,
             paste_fallback_chars: DEFAULT_PASTE_FALLBACK_CHARS,
         }
     }
@@ -1333,12 +1284,11 @@ mod tests {
             auto_enter_on_silence: false,
             remove_fillers: false,
             romanize_output: false,
-            typing_speed: TypingSpeed::Fast,
             paste_fallback_chars: 90,
         };
         save_config_to(&cfg_file, &cfg).unwrap();
         let raw = fs::read_to_string(&cfg_file).unwrap();
-        assert!(raw.contains("typing_speed = \"fast\""));
+        assert!(!raw.contains("typing_speed"));
         assert!(raw.contains("romanize_output = false"));
         assert!(raw.contains("paste_fallback_chars = 90"));
         let loaded = load_config_from(&cfg_file);
@@ -1347,7 +1297,6 @@ mod tests {
         assert!(!loaded.auto_enter_on_silence);
         assert!(!loaded.remove_fillers);
         assert!(!loaded.romanize_output);
-        assert_eq!(loaded.typing_speed, TypingSpeed::Fast);
         assert_eq!(loaded.paste_fallback_chars, 90);
 
         // Legacy key alias `romanize_telugu` still deserializes into `romanize_output`.
@@ -1358,15 +1307,28 @@ mod tests {
         .unwrap();
         assert!(!load_config_from(&cfg_file).romanize_output);
 
-        // Verify slow preset roundtrips too.
-        let slow = AppConfig {
-            typing_speed: TypingSpeed::Slow,
-            ..cfg
-        };
-        save_config_to(&cfg_file, &slow).unwrap();
-        assert_eq!(load_config_from(&cfg_file).typing_speed, TypingSpeed::Slow);
+        // Legacy configs containing removed `typing_speed` still load without resetting other keys.
+        fs::write(
+            &cfg_file,
+            r#"active_language = "te"
+installed_packs = ["ta-te-kn-ml.tzf"]
+auto_enter_on_silence = false
+remove_fillers = false
+romanize_output = false
+typing_speed = "slow"
+paste_fallback_chars = 60
+"#,
+        )
+        .unwrap();
+        let with_old_speed = load_config_from(&cfg_file);
+        assert_eq!(with_old_speed.active_language.as_deref(), Some("te"));
+        assert_eq!(with_old_speed.installed_packs, vec!["ta-te-kn-ml.tzf"]);
+        assert!(!with_old_speed.auto_enter_on_silence);
+        assert!(!with_old_speed.remove_fillers);
+        assert!(!with_old_speed.romanize_output);
+        assert_eq!(with_old_speed.paste_fallback_chars, 60);
 
-        // Existing configs without new keys default toggles to true and typing_speed to natural.
+        // Existing configs without newer keys default toggles to true and paste_fallback_chars to 120.
         fs::write(
             &cfg_file,
             "active_language = \"en\"\ninstalled_packs = []\n",
@@ -1376,11 +1338,7 @@ mod tests {
         assert!(legacy.auto_enter_on_silence);
         assert!(legacy.remove_fillers);
         assert!(legacy.romanize_output);
-        assert_eq!(legacy.typing_speed, TypingSpeed::Natural);
         assert_eq!(legacy.paste_fallback_chars, DEFAULT_PASTE_FALLBACK_CHARS);
-        assert_eq!(TypingSpeed::Fast.delays_ms(), (16, 10, 5));
-        assert_eq!(TypingSpeed::Natural.delays_ms(), (32, 18, 9));
-        assert_eq!(TypingSpeed::Slow.delays_ms(), (50, 30, 16));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -27,8 +27,9 @@ Serialized by `src/models_manifest.rs` using `toml::to_string_pretty`. Missing f
 | `auto_enter_on_silence` | `bool` | `true` | Press `Return` after hands-free Silero VAD auto-stop when text is non-empty. |
 | `remove_fillers` | `bool` | `true` | Remove fillers, stutters, and normalize sentence-start capitalization (outside terminals/IDEs). |
 | `romanize_output` | `bool` | `true` | Enable Tier 1 Latin transliteration. Accepts legacy TOML alias `romanize_telugu`. |
-| `typing_speed` | `"fast" \| "natural" \| "slow"` | `"natural"` | Adaptive typing preset: `fast` `(16, 10, 5)` ms, `natural` `(32, 18, 9)` ms, `slow` `(50, 30, 16)` ms. |
 | `paste_fallback_chars` | `usize` | `120` | Final-emission char threshold for transient `Cmd+V` paste fallback (`0` disables). |
+
+Unknown keys (such as the removed `typing_speed` key from earlier configs) are ignored by `serde` without resetting other settings.
 
 Example:
 
@@ -38,7 +39,6 @@ installed_packs = ["en-ru-uk.tzf", "ta-te-kn-ml.tzf"]
 auto_enter_on_silence = true
 remove_fillers = true
 romanize_output = true
-typing_speed = "natural"
 paste_fallback_chars = 120
 ```
 

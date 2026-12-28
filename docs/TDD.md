@@ -9,14 +9,14 @@ Hush is a single-binary native macOS application (`src/main.rs`) composed of 10 
 | Module | Lines | Responsibility |
 | :--- | ---: | :--- |
 | `src/main.rs` | 102 | Entry point; dispatches `--list-langs`, `--download`, `--cli-transcribe`, or `hud::run()`. |
-| `src/hud.rs` | 2,439 | `NSApplication` accessory shell, `NSStatusItem` menu, `ActionHandler` Obj-C class, caret-tracked `NSPanel` (`HudBackgroundView`, `WaveformView`), Language Manager window (`FlippedView`), `AppState`, `decide_stop`, GCD event queue, LaunchAgent plist writer & startup upgrade (`MallocLargeCache=0`), `hush-audio-pump` thread. |
+| `src/hud.rs` | 2,389 | `NSApplication` accessory shell, `NSStatusItem` menu, `ActionHandler` Obj-C class, caret-tracked `NSPanel` (`HudBackgroundView`, `WaveformView`), Language Manager window (`FlippedView`), `AppState`, `decide_stop`, GCD event queue, LaunchAgent plist writer & startup upgrade (`MallocLargeCache=0`), `hush-audio-pump` thread. |
 | `src/hotkey.rs` | 547 | Pure `HotkeyStateMachine`, global `CGEventTap` listener thread (`hush-hotkey`), `40 ms` timeout watchdog (`hush-hotkey-timer`), `AXIsProcessTrusted` helpers. |
 | `src/audio.rs` | 339 | `cpal` CoreAudio input stream opened only during recording; lock-free `ringbuf::HeapRb<i16>` (8 s headroom) with zero-allocation downmix and fractional linear resampler (`ResamplerState`). |
 | `src/asr.rs` | 1,104 | `AsrWorker` (`hush-asr`), `MappedFile` read-only `mmap` loader, `tinyasr` two-pass integration (`LIVE_BEAM = 2`, `FINAL_BEAM = 4`), `MAX_UTTERANCE_SECS = 120` PCM cap (`AsrEvent::MaxLengthStop`), standalone Silero VAD `SilenceTracker`, `hw.perflevel0.physicalcpu` thread clamping, `malloc_zone_pressure_relief`. |
-| `src/inject.rs` | 1,472 | `TypeWorker` (`hush-typer`), `TypeBackend` trait (real + `FakeBackend` for tests), `CGEvent` Unicode/Backspace/`Return`/`Cmd+V` posting, transient `NSPasteboard` snapshot/restore (`hush-pb-restore`), AX caret rect and smart leading space helpers. |
+| `src/inject.rs` | 1,416 | `TypeWorker` (`hush-typer`), `TypeBackend` trait (real + `FakeBackend` for tests), `CGEvent` Unicode/Backspace/`Return`/`Cmd+V` posting with fixed adaptive pacing (`16/10/5 ms`, `+6 ms` Electron/browser), transient `NSPasteboard` snapshot/restore (`hush-pb-restore`), AX caret rect and smart leading space helpers. |
 | `src/postprocess.rs` | 870 | `PostProcessor` compiling `dictionary.toml` into `AhoCorasick` (`LeftmostLongest`) + `RegexSet`, inline filler/stutter/space/punctuation cleanup, spoken newline commands, chat/IDE/terminal bundle classification, trailing period stripping. |
 | `src/romanize.rs` | 1,375 | Pure rule-based Tier 1 transliteration across 17 script groups (10 Indic/Brahmic Unicode blocks + 7 other scripts). |
-| `src/models_manifest.rs` | 1,386 | Static catalog of 94 `LanguageEntry` items across 37 `.tzf.gz` archives + `silero_vad.onnx.gz`, pack deduplication, `ureq` + `flate2` atomic downloader, `AppConfig` & `TypingSpeed` TOML persistence. |
+| `src/models_manifest.rs` | 1,344 | Static catalog of 94 `LanguageEntry` items across 37 `.tzf.gz` archives + `silero_vad.onnx.gz`, pack deduplication, `ureq` + `flate2` atomic downloader, `AppConfig` TOML persistence. |
 | `src/diag.rs` | 103 | `UtteranceTrace`: lightweight monotonic-clock `stderr` tracer gated behind `HUSH_DIAG=1` (`OnceLock<bool>`). |
 
 ## Thread Topology & Message Flow

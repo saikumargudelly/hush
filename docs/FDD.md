@@ -30,7 +30,6 @@ Menu items (in order):
 - **Auto-Enter on Silence** — toggles `config.auto_enter_on_silence` (default `true`).
 - **Remove Fillers & Stutters** — toggles `config.remove_fillers` (default `true`).
 - **Romanize Output (Latin)** — toggles `config.romanize_output` (default `true`).
-- **Typing Speed** submenu — `Fast` / `Natural` (default) / `Slow`. Updates the live `TypeWorker` immediately via an atomic without restart.
 - **Launch at Login** — toggles presence of `~/Library/LaunchAgents/com.saikumargudelly.hush.plist`.
 - **Open Dictionary…** — ensures starter `dictionary.toml` exists and opens it in the default editor.
 - **Copy Last Dictation** — copies the most recent entry of the in-memory ring buffer (max `5` entries). Disabled when empty.
@@ -72,13 +71,12 @@ When recording stops (`FinishSession`):
 | Key-by-key (`CGEvent`) | One Unicode `CGEvent` pair per `char` with cleared modifier flags | Adaptive per-char delay based on remaining queued chars; `+6 ms` for 27 Electron/browser bundle IDs |
 | Transient paste (`Cmd+V`) | Snapshots all `NSPasteboardItem` UTIs/bytes, writes string + `org.nspasteboard.TransientType`, posts `Cmd+V` | Sleeps `35 ms` settle before optional `Return`; restores snapshot after `200 ms` if `pb.changeCount()` is unchanged |
 
-Typing speed delays `(<=12 pending, 13..=28 pending, >28 pending)`:
+Fixed adaptive `CGEvent` per-character delays `(<=12 pending, 13..=28 pending, >28 pending)`:
 
-| Preset | Normal | Medium | Fast catch-up | Electron/browser (`+6 ms`) |
-| :--- | :--- | :--- | :--- | :--- |
-| `fast` | `16 ms` | `10 ms` | `5 ms` | `22 / 16 / 11 ms` |
-| `natural` (default) | `32 ms` | `18 ms` | `9 ms` | `38 / 24 / 15 ms` |
-| `slow` | `50 ms` | `30 ms` | `16 ms` | `56 / 36 / 22 ms` |
+| App class | Normal | Medium | Fast catch-up |
+| :--- | :--- | :--- | :--- |
+| Native macOS apps | `16 ms` | `10 ms` | `5 ms` |
+| Electron / browsers (`+6 ms`) | `22 ms` | `16 ms` | `11 ms` |
 
 Backspace delay (if any diff uses backspaces) is `8 ms` per backspace with a `5 ms` settle gap before replacement text.
 
