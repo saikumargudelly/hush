@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & package (macOS arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          EXPECTED_TAG="v${CARGO_VERSION}"
+          if [[ -z "$CARGO_VERSION" ]]; then
+            echo "Error: could not read version from Cargo.toml." >&2
+            exit 1
+          fi
+          if [[ "$TAG_NAME" != "$EXPECTED_TAG" ]]; then
+            echo "Error: tag '$TAG_NAME' does not match Cargo.toml version '$EXPECTED_TAG'." >&2
+            exit 1
+          fi
+          echo "Verified tag $TAG_NAME matches Cargo.toml version $CARGO_VERSION."
+
+      - name: Validate signing secrets
+        env:
+          HUSH_SIGN_CERT_P12_BASE64: ${{ secrets.HUSH_SIGN_CERT_P12_BASE64 }}
+          HUSH_SIGN_CERT_PASSWORD: ${{ secrets.HUSH_SIGN_CERT_PASSWORD }}
+          HUSH_SIGN_IDENTITY: ${{ secrets.HUSH_SIGN_IDENTITY }}
+        run: |
+          if [[ -z "$HUSH_SIGN_CERT_P12_BASE64" ]]; then
+            echo "Error: missing secret HUSH_SIGN_CERT_P12_BASE64." >&2
+            exit 1
+          fi
+          if [[ -z "$HUSH_SIGN_CERT_PASSWORD" ]]; then
+            echo "Error: missing secret HUSH_SIGN_CERT_PASSWORD." >&2
+            exit 1
+          fi
+          if [[ -z "$HUSH_SIGN_IDENTITY" || "$HUSH_SIGN_IDENTITY" == "-" ]]; then
+            echo "Error: missing or invalid secret HUSH_SIGN_IDENTITY." >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Import signing certificate into temporary keychain
+        env:
+          HUSH_SIGN_CERT_P12_BASE64: ${{ secrets.HUSH_SIGN_CERT_P12_BASE64 }}
+          HUSH_SIGN_CERT_PASSWORD: ${{ secrets.HUSH_SIGN_CERT_PASSWORD }}
+          HUSH_SIGN_IDENTITY: ${{ secrets.HUSH_SIGN_IDENTITY }}
+        run: |
+          KC_PATH="$RUNNER_TEMP/hush-signing.keychain-db"
+          KC_PASS="$(uuidgen)"
+          P12_PATH="$RUNNER_TEMP/hush-release.p12"
+
+          echo "KC_PATH=$KC_PATH" >> "$GITHUB_ENV"
+          echo "P12_PATH=$P12_PATH" >> "$GITHUB_ENV"
+          echo "::add-mask::$KC_PASS"
+
+          printf '%s' "$HUSH_SIGN_CERT_P12_BASE64" | base64 --decode > "$P12_PATH"
+
+          security create-keychain -p "$KC_PASS" "$KC_PATH"
+          security set-keychain-settings -lut 21600 "$KC_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KC_PATH"
+
+          security import "$P12_PATH" -k "$KC_PATH" -P "$HUSH_SIGN_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC_PATH"
+
+          # Prepend temp keychain without requiring `find-identity -v` (self-signed certs are omitted by -v).
+          EXISTING_KEYCHAINS="$(security list-keychains -d user | sed 's/^[[:space:]]*"//;s/"$//')"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$KC_PATH" $EXISTING_KEYCHAINS
+
+          if ! security find-identity -p codesigning "$KC_PATH" | grep -Fq "\"$HUSH_SIGN_IDENTITY\""; then
+            echo "Error: imported keychain does not contain signing identity '$HUSH_SIGN_IDENTITY'." >&2
+            security find-identity -p codesigning "$KC_PATH" >&2 || true
+            exit 1
+          fi
+
+      - name: Build, sign, verify, and package DMG/ZIP
+        env:
+          HUSH_REQUIRE_SIGNED: '1'
+          HUSH_SIGN_IDENTITY: ${{ secrets.HUSH_SIGN_IDENTITY }}
+        run: |
+          ./scripts/dmg.sh
+          codesign -d -r- dist/Hush.app 2>&1
+          (cd dist && shasum -a 256 -c Hush-macos-aarch64.dmg.sha256 Hush-macos-aarch64.zip.sha256)
+
+      - name: Clean up temporary keychain
+        if: always()
+        run: |
+          if [[ -n "${KC_PATH:-}" && -f "$KC_PATH" ]]; then
+            security delete-keychain "$KC_PATH" || true
+          fi
+          if [[ -n "${P12_PATH:-}" && -f "$P12_PATH" ]]; then
+            rm -f "$P12_PATH"
+          fi
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hush-macos-aarch64
+          if-no-files-found: error
+          path: |
+            dist/Hush-macos-aarch64.dmg
+            dist/Hush-macos-aarch64.dmg.sha256
+            dist/Hush-macos-aarch64.zip
+            dist/Hush-macos-aarch64.zip.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: hush-macos-aarch64
+          path: dist
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ### Install (macOS Apple Silicon)
+            1. Download `Hush-macos-aarch64.dmg` (or `Hush-macos-aarch64.zip`).
+            2. Drag **Hush.app** into **Applications**.
+            3. On first launch, allow it via **System Settings → Privacy & Security → Open Anyway**, or run:
+               ```sh
+               xattr -rd com.apple.quarantine /Applications/Hush.app
+               ```
+          files: |
+            dist/Hush-macos-aarch64.dmg
+            dist/Hush-macos-aarch64.dmg.sha256
+            dist/Hush-macos-aarch64.zip
+            dist/Hush-macos-aarch64.zip.sha256

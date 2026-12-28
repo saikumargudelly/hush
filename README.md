@@ -32,6 +32,19 @@ Measured on macOS 27.3.1 (Apple M2, 4 P-cores), release profile (`opt-level = 3`
 
 ## Install & Build
 
+### Download from GitHub Releases
+
+1. Download **`Hush-macos-aarch64.dmg`** (or **`Hush-macos-aarch64.zip`**) from the [Releases](https://github.com/saikumargudelly/hush/releases) page (optionally verify with the matching `.sha256` file).
+2. Open the `.dmg` and drag **Hush.app** into **`/Applications/`**.
+3. On first launch (self-signed build), allow Hush via **System Settings → Privacy & Security → Open Anyway**, or run:
+   ```bash
+   xattr -rd com.apple.quarantine /Applications/Hush.app
+   ```
+
+Hush silently checks GitHub Releases once on launch and shows **`Update Available (vX.Y.Z)…`** in the menu bar when a newer release exists (plus a manual **Check for Updates…** item). No startup popup and no auto-updater.
+
+### Build from Source
+
 Requirements: macOS 13.0+ on Apple Silicon, Rust (edition `2024`), Xcode Command Line Tools.
 
 ```bash
@@ -40,9 +53,15 @@ mv dist/Hush.app /Applications/Hush.app
 open /Applications/Hush.app
 ```
 
+For local builds that replace an installed release app, sign with the same **`"Hush Release"`** certificate so macOS preserves permissions across updates:
+
+```bash
+HUSH_REQUIRE_SIGNED=1 HUSH_SIGN_IDENTITY="Hush Release" ./scripts/dmg.sh
+```
+
 Move `Hush.app` into `/Applications/` **before** enabling **Launch at Login**, because the generated LaunchAgent plist records the exact path returned by `std::env::current_exe()`.
 
-On first launch with no models installed, the language picker opens automatically. You can also manage packs or test transcription from the CLI:
+On first launch with no models installed, the language picker opens automatically, and the one-time permissions alert appears once onboarding closes. You can also manage packs or test transcription from the CLI:
 
 ```bash
 ./dist/Hush.app/Contents/MacOS/hush --list-langs
@@ -63,12 +82,13 @@ On first launch with no models installed, the language picker opens automaticall
 
 ## Permissions & Code Signing
 
-Hush requires two macOS permissions:
+Hush requires two macOS permissions (instructions adapt automatically to the running macOS version):
 
 - **Microphone**: Captures audio locally only while actively dictating (orange indicator turns off immediately on stop).
-- **Accessibility**: Registers the global Right Option / Escape `CGEventTap` (passing `Shift`/`Control`/`Command`+`Escape` through to the focused app), reads caret bounds / text before the caret for smart spacing, and posts synthetic `CGEvent` keystrokes and layout-aware `Cmd+V`.
+- **Accessibility** *(macOS < 27.3)* / **System & App Protection Override** *(macOS 27.3+)*: Required for the global Right Option / Escape `CGEventTap` (passing `Shift`/`Control`/`Command`+`Escape` through to the focused app), reading caret bounds and `AXValue` context for smart spacing, typing via Unicode `CGEvent`s, and layout-aware `Cmd+V` fallback.
+  - On **macOS 27.3+**, go to **System Settings → Privacy & Security → System & App Protection Override**, click **`+`** to add `/Applications/Hush.app`, and choose **Override System Protections**. *(Optional: click **`ⓘ`** next to Hush and toggle **Live Activity** off to shrink the menu-bar banner.)*
 
-By default, `./scripts/bundle.sh` checks `HUSH_SIGN_IDENTITY`, then looks for a local self-signed certificate named `"Hush Dev"`, and otherwise falls back to ad-hoc signing (`-`). Ad-hoc rebuilds change the binary CDHash and trigger fresh Accessibility/Microphone prompts. Creating a local `"Hush Dev"` code-signing certificate in Keychain Access avoids TCC re-prompts across rebuilds.
+By default, `./scripts/bundle.sh` checks `HUSH_SIGN_IDENTITY`, then a valid `Apple Development:` identity, then `"Hush Dev"`, and otherwise falls back to ad-hoc signing (`-`). Ad-hoc rebuilds change the binary CDHash and trigger fresh permission prompts. Set `HUSH_REQUIRE_SIGNED=1 HUSH_SIGN_IDENTITY="Hush Release"` (as [`.github/workflows/release.yml`](.github/workflows/release.yml) and `./scripts/dmg.sh` do) to fail closed if signing fails or uses a different identity.
 
 ## Configuration
 

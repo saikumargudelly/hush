@@ -68,17 +68,43 @@ Controlled probe result: `0 leaks`.
 ## 4. TCC Permissions & Code-Signing Troubleshooting
 
 Hush relies on two macOS TCC grants keyed to `com.saikumargudelly.hush`:
-- **Accessibility** (required for `CGEventTap`, caret tracking, smart leading space, and synthetic typing/paste)
-- **Microphone** (required for `cpal` CoreAudio input)
+- **Accessibility** *(macOS < 27.3)* / **System & App Protection Override** *(macOS 27.3+)* — required for `CGEventTap`, caret tracking, `AXValue` smart leading space, Unicode `CGEvent` typing, and `Cmd+V` paste fallback.
+  - On **macOS 27.3+**: open **System Settings → Privacy & Security → System & App Protection Override**, click **`+`** to add `/Applications/Hush.app`, and choose **Override System Protections**. Optionally click **`ⓘ`** next to Hush and turn **Live Activity** off to shrink the menu-bar banner.
+- **Microphone** — required for `cpal` CoreAudio input.
+
+### First-Launch Gatekeeper Step (Self-Signed Releases)
+
+Downloaded release bundles are signed with the self-signed `"Hush Release"` certificate. On first launch, allow Hush via **System Settings → Privacy & Security → Open Anyway**, or run:
+
+```bash
+xattr -rd com.apple.quarantine /Applications/Hush.app
+```
 
 ### Avoiding Re-Prompts Across Rebuilds
 
-Ad-hoc signing (`codesign --sign -`) changes the binary CDHash every build, causing macOS to treat each rebuild as a new app. `./scripts/bundle.sh` automatically selects:
+Ad-hoc signing (`codesign --sign -`) changes the binary CDHash every build, causing macOS to treat each rebuild as a new app. `./scripts/bundle.sh` uses:
 1. `$HUSH_SIGN_IDENTITY`, if set in the environment.
-2. A local Keychain code-signing certificate named `"Hush Dev"`, if present.
-3. Ad-hoc signing (`-`) as a fallback.
+2. When `HUSH_REQUIRE_SIGNED=1` is **not** set: first valid `Apple Development:` identity, then `"Hush Dev"`, then ad-hoc `-`.
+3. When `HUSH_REQUIRE_SIGNED=1` **is** set (default for `./scripts/dmg.sh` and CI): fails immediately if `HUSH_SIGN_IDENTITY` is empty or `-`, verifies with `codesign --verify --deep --strict --verbose=2`, rejects `Signature=adhoc`, and asserts exact `Authority=$HUSH_SIGN_IDENTITY`.
 
-Create a self-signed `"Hush Dev"` certificate in Keychain Access (Certificate Assistant → Create a Certificate → Code Signing) so rebuilds retain TCC trust.
+For local builds that replace an installed release app, sign with the same self-signed **`"Hush Release"`** certificate:
+
+```bash
+HUSH_REQUIRE_SIGNED=1 HUSH_SIGN_IDENTITY="Hush Release" ./scripts/dmg.sh
+```
+
+Note: Do not rely on `security find-identity -v -p codesigning` to detect `"Hush Release"`, because untrusted self-signed certificates are omitted by `-v`.
+
+### Release Pipeline & GitHub Actions Secrets
+
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on `macos-15`:
+- **`workflow_dispatch`**: runs `fmt`, `clippy`, `test`, imports the `"Hush Release"` `.p12` into a temporary keychain, runs `./scripts/dmg.sh`, and uploads workflow artifacts only (**never** publishes a release).
+- **`push` of `v*` tag**: validates that the tag matches `Cargo.toml`'s `version`, runs the same build/sign/verify/package pipeline, and publishes `Hush-macos-aarch64.dmg`, `Hush-macos-aarch64.zip`, and both `.sha256` checksum files to GitHub Releases.
+
+Required repository secrets:
+- `HUSH_SIGN_CERT_P12_BASE64` — base64-encoded `.p12` containing the `"Hush Release"` certificate and private key.
+- `HUSH_SIGN_CERT_PASSWORD` — password protecting that `.p12`.
+- `HUSH_SIGN_IDENTITY` — `"Hush Release"`.
 
 ### Resetting Stale TCC Entries
 

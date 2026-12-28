@@ -7,6 +7,7 @@ pub mod inject;
 pub mod models_manifest;
 pub mod postprocess;
 pub mod romanize;
+pub mod updates;
 
 use std::io::{self, Write};
 use std::time::{Duration, Instant};

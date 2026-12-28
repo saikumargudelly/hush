@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and vers
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-28
+
+### Added
+- Tag-triggered (`v*`) GitHub Actions release workflow (`.github/workflows/release.yml`) and DMG/ZIP packaging script (`scripts/dmg.sh`) producing `Hush-macos-aarch64.dmg`, `Hush-macos-aarch64.zip`, and `.sha256` checksums, signed with a dedicated self-signed `"Hush Release"` `.p12` certificate imported into a temporary keychain (`workflow_dispatch` uploads artifacts only; only `v*` tags publish a GitHub Release).
+- Fail-closed signing verification in `scripts/bundle.sh` (`--locked`, `SKIP_BUILD=1`, `HUSH_REQUIRE_SIGNED=1`, `codesign --verify --deep --strict`, and `Authority=` check rejecting ad-hoc signatures).
+- Zero-dependency GitHub Releases update checker (`src/updates.rs`) using existing `ureq` (`rustls`), treating HTTP `404` as up to date, validating top-level release URLs against `https://github.com/saikumargudelly/hush/releases/tag/`, running once silently on startup, and exposing **`Check for Updates…`** / **`Update Available (<tag>)…`** in the menu bar (no startup popup, no polling, no auto-updater).
+
+### Changed
+- Made permission alerts and menu items version-aware via `NSProcessInfo` (`src/hud.rs`): macOS 27.3+ shows **System & App Protection Override** (including clicking **`+`** to add `/Applications/Hush.app` and the optional **Live Activity** toggle under `ⓘ`), macOS < 27.3 shows **Accessibility** only, and both accurately describe Unicode `CGEvent` typing and caret/`AXValue` reads.
+- Deferred the first-launch permission alert until the onboarding language window closes when no language pack is installed yet, and fixed the double `open_system_settings` call when both permissions are missing so Microphone no longer overrides the Accessibility/Override pane.
+- Wrapped modal `NSAlert`s behind `PendingAlert` so they run after releasing the `APP_STATE` borrow in `drain_events_trampoline`.
+
 ## [0.1.1] - 2026-12-28
 
 ### Added

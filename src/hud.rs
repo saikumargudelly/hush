@@ -19,7 +19,9 @@ use objc2_app_kit::{
     NSTextField, NSVariableStatusItemLength, NSView, NSWindow, NSWindowCollectionBehavior,
     NSWindowStyleMask, NSWorkspace,
 };
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL};
+use objc2_foundation::{
+    MainThreadMarker, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSTimer, NSURL,
+};
 use ringbuf::traits::Consumer;
 
 use crate::asr::{AsrCommand, AsrEvent, AsrWorker};
@@ -39,6 +41,7 @@ use crate::models_manifest::{
     models_dir, remove_pack, save_config, total_download_bytes,
 };
 use crate::postprocess::{PostProcessOptions, ensure_dictionary_file, is_terminal_or_ide};
+use crate::updates::{ReleaseInfo, check_latest_release};
 
 const INDICATOR_W: f64 = 68.0;
 const INDICATOR_H: f64 = 24.0;
@@ -257,9 +260,23 @@ fn decide_stop(
 enum UiEvent {
     Hotkey(HotkeyAction),
     Asr(AsrEvent),
-    FocusLost { session_id: u64, copied: bool },
+    FocusLost {
+        session_id: u64,
+        copied: bool,
+    },
     DownloadProgress(DownloadProgress),
     DownloadFinished(Result<AppConfig, String>),
+    UpdateCheckFinished {
+        manual: bool,
+        result: Result<Option<ReleaseInfo>, String>,
+    },
+    ShowOnboardingPermissions,
+}
+
+enum PendingAlert {
+    Permissions { missing_ax: bool, missing_mic: bool },
+    UpToDate,
+    UpdateError(String),
 }
 
 static EVENT_QUEUE: OnceLock<Mutex<VecDeque<UiEvent>>> = OnceLock::new();
@@ -289,13 +306,34 @@ extern "C" fn drain_events_trampoline(_ctx: *mut c_void) {
             .map(|mut q| q.drain(..).collect())
             .unwrap_or_default();
 
+        let mut alerts = Vec::new();
         APP_STATE.with(|slot| {
             if let Some(state) = slot.borrow_mut().as_mut() {
                 for ev in events {
-                    state.handle_event(ev, mtm);
+                    if let Some(alert) = state.handle_event(ev, mtm) {
+                        alerts.push(alert);
+                    }
                 }
             }
         });
+        for alert in alerts {
+            match alert {
+                PendingAlert::Permissions {
+                    missing_ax,
+                    missing_mic,
+                } => show_missing_permissions_alert(mtm, missing_ax, missing_mic),
+                PendingAlert::UpToDate => show_update_status_alert(
+                    mtm,
+                    "You’re Up to Date",
+                    &format!("Hush v{} is the latest version.", env!("CARGO_PKG_VERSION")),
+                ),
+                PendingAlert::UpdateError(err) => show_update_status_alert(
+                    mtm,
+                    "Update Check Failed",
+                    &format!("Could not check for updates:\n\n{err}"),
+                ),
+            }
+        }
     });
 }
 
@@ -1301,6 +1339,42 @@ define_class!(
             );
         }
 
+        #[unsafe(method(onCheckForUpdates:))]
+        fn on_check_for_updates(&self, _sender: Option<&AnyObject>) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                APP_STATE.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.start_update_check(true, mtm);
+                    }
+                });
+            }
+        }
+
+        #[unsafe(method(onOpenUpdate:))]
+        fn on_open_update(&self, _sender: Option<&AnyObject>) {
+            let url = APP_STATE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(|state| state.available_update.as_ref().map(|u| u.url.clone()))
+            });
+            if let Some(url) = url {
+                open_system_settings(&url);
+            }
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &AnyObject) {
+            APP_STATE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut()
+                    && state.pending_onboarding_permissions
+                {
+                    state.pending_onboarding_permissions = false;
+                    state.lang_window = None;
+                    enqueue_ui_event(UiEvent::ShowOnboardingPermissions);
+                }
+            });
+        }
+
         #[unsafe(method(onQuit:))]
         fn on_quit(&self, _sender: Option<&AnyObject>) {
             if let Some(mtm) = MainThreadMarker::new() {
@@ -1453,6 +1527,11 @@ struct AppState {
     search_query: String,
     selected_codes: BTreeSet<String>,
     downloading: bool,
+    pending_onboarding_permissions: bool,
+
+    // Update checker state (one-shot on startup + manual menu action, no polling).
+    available_update: Option<ReleaseInfo>,
+    checking_update: bool,
 }
 
 thread_local! {
@@ -1651,13 +1730,19 @@ impl AppState {
 
         let ax_ok = is_accessibility_trusted();
         let mic_status = mic_authorization_status();
+        let is_27_3_plus = running_macos_is_27_3_or_later();
         if !ax_ok || mic_status == MicAuth::Denied {
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             if !ax_ok {
+                let ax_title = if is_27_3_plus {
+                    "⚠ Grant System & App Protection Override…"
+                } else {
+                    "⚠ Grant Accessibility Permission…"
+                };
                 let item = unsafe {
                     NSMenuItem::initWithTitle_action_keyEquivalent(
                         mtm.alloc(),
-                        &NSString::from_str("⚠ Grant Accessibility Permission…"),
+                        &NSString::from_str(ax_title),
                         Some(sel!(onOpenAccessibilitySettings:)),
                         &NSString::from_str(""),
                     )
@@ -1682,6 +1767,41 @@ impl AppState {
                 menu.addItem(&item);
             }
         }
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        if let Some(info) = &self.available_update {
+            let update_title = format!("Update Available ({})…", info.tag);
+            let update_item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str(&update_title),
+                    Some(sel!(onOpenUpdate:)),
+                    &NSString::from_str(""),
+                )
+            };
+            unsafe {
+                update_item.setTarget(Some(&*self.handler));
+            }
+            menu.addItem(&update_item);
+        }
+        let check_title = if self.checking_update {
+            "Checking for Updates…"
+        } else {
+            "Check for Updates…"
+        };
+        let check_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str(check_title),
+                Some(sel!(onCheckForUpdates:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe {
+            check_item.setTarget(Some(&*self.handler));
+        }
+        check_item.setEnabled(!self.checking_update);
+        menu.addItem(&check_item);
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let quit_item = unsafe {
@@ -1721,7 +1841,7 @@ impl AppState {
         self.rebuild_menu(mtm);
     }
 
-    fn handle_event(&mut self, event: UiEvent, mtm: MainThreadMarker) {
+    fn handle_event(&mut self, event: UiEvent, mtm: MainThreadMarker) -> Option<PendingAlert> {
         match event {
             UiEvent::Hotkey(action) => match action {
                 HotkeyAction::StartPushToTalk => {
@@ -1798,7 +1918,7 @@ impl AppState {
                     had_text,
                 } => {
                     if self.active_session_id != Some(session_id) {
-                        return;
+                        return None;
                     }
                     self.active_session_id = None;
                     let trace = self.active_trace.take();
@@ -1814,7 +1934,7 @@ impl AppState {
                             copy_to_clipboard(&full_text);
                         }
                         self.hide_indicator();
-                        return;
+                        return None;
                     }
                     if prepend_space
                         && !append.is_empty()
@@ -1882,7 +2002,7 @@ impl AppState {
                     {
                         self.last_finalized_session = None;
                     }
-                    return;
+                    return None;
                 }
                 if let Some((_, text)) = self
                     .last_finalized_session
@@ -1948,6 +2068,10 @@ impl AppState {
                             if let Some(lw) = self.lang_window.take() {
                                 lw.window.close();
                             }
+                            if self.pending_onboarding_permissions {
+                                self.pending_onboarding_permissions = false;
+                                enqueue_ui_event(UiEvent::ShowOnboardingPermissions);
+                            }
                         } else if let Some(lw) = &self.lang_window {
                             lw.progress.setHidden(true);
                             lw.install_btn.setEnabled(true);
@@ -1966,7 +2090,55 @@ impl AppState {
                     }
                 }
             }
+            UiEvent::UpdateCheckFinished { manual, result } => {
+                self.checking_update = false;
+                let alert = match result {
+                    Ok(Some(info)) => {
+                        self.available_update = Some(info);
+                        None
+                    }
+                    Ok(None) => {
+                        self.available_update = None;
+                        manual.then_some(PendingAlert::UpToDate)
+                    }
+                    Err(err) => {
+                        if manual {
+                            Some(PendingAlert::UpdateError(err))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                self.rebuild_menu(mtm);
+                return alert;
+            }
+            UiEvent::ShowOnboardingPermissions => {
+                let ax_ok = is_accessibility_trusted();
+                let mic_denied = mic_authorization_status() == MicAuth::Denied;
+                if !ax_ok || mic_denied {
+                    return Some(PendingAlert::Permissions {
+                        missing_ax: !ax_ok,
+                        missing_mic: mic_denied,
+                    });
+                }
+            }
         }
+        None
+    }
+
+    fn start_update_check(&mut self, manual: bool, mtm: MainThreadMarker) {
+        if self.checking_update {
+            return;
+        }
+        self.checking_update = true;
+        self.rebuild_menu(mtm);
+        thread::Builder::new()
+            .name("hush-update-check".into())
+            .spawn(move || {
+                let result = check_latest_release(env!("CARGO_PKG_VERSION"));
+                enqueue_ui_event(UiEvent::UpdateCheckFinished { manual, result });
+            })
+            .ok();
     }
 
     fn start_dictation(&mut self, hands_free: bool, mtm: MainThreadMarker) {
@@ -2332,6 +2504,7 @@ impl AppState {
         window.setTitle(&NSString::from_str(title));
         unsafe {
             window.setReleasedWhenClosed(false);
+            let _: () = msg_send![&*window, setDelegate: &*self.handler];
         }
         window.center();
 
@@ -2706,21 +2879,66 @@ fn build_indicator_panel(mtm: MainThreadMarker) -> (Retained<NSPanel>, Retained<
     (panel, hud_view)
 }
 
-fn show_missing_permissions_alert(mtm: MainThreadMarker, missing_ax: bool, missing_mic: bool) {
+fn is_macos_27_3_or_later(major: isize, minor: isize, _patch: isize) -> bool {
+    (major, minor) >= (27, 3)
+}
+
+fn running_macos_is_27_3_or_later() -> bool {
+    let v = NSProcessInfo::processInfo().operatingSystemVersion();
+    is_macos_27_3_or_later(v.majorVersion, v.minorVersion, v.patchVersion)
+}
+
+fn permission_alert_copy(
+    missing_ax: bool,
+    missing_mic: bool,
+    is_27_3_plus: bool,
+) -> (String, String) {
     let mut lines = Vec::new();
     if missing_mic {
         lines.push("• Microphone — required to capture speech locally.");
     }
     if missing_ax {
-        lines.push("• Accessibility — required for the Right Option hotkey and Cmd+V paste.");
+        if is_27_3_plus {
+            lines.push(
+                "• System & App Protection Override — required for the Right Option hotkey, reading the active text caret/context (AXValue), typing via Unicode CGEvents, and Cmd+V paste fallback. Click + to add /Applications/Hush.app and choose Override System Protections.\n  Tip: You can click ⓘ next to Hush and turn Live Activity off to shrink the menu-bar banner.",
+            );
+        } else {
+            lines.push(
+                "• Accessibility — required for the Right Option hotkey, reading the active text caret/context (AXValue), typing via Unicode CGEvents, and Cmd+V paste fallback.",
+            );
+        }
     }
+    let footer = if missing_ax && missing_mic {
+        "\n\nOpen Settings opens the first required pane; open Microphone from Hush’s menu bar afterward if needed."
+    } else {
+        ""
+    };
+    (
+        "Hush Permissions Needed".to_string(),
+        format!(
+            "Grant these permissions in System Settings:\n\n{}{}",
+            lines.join("\n\n"),
+            footer
+        ),
+    )
+}
+
+fn show_update_status_alert(mtm: MainThreadMarker, title: &str, body: &str) {
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Informational);
-    alert.setMessageText(&NSString::from_str("Hush Permissions Needed"));
-    alert.setInformativeText(&NSString::from_str(&format!(
-        "Grant these permissions in System Settings:\n\n{}",
-        lines.join("\n")
-    )));
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(body));
+    alert.addButtonWithTitle(&NSString::from_str("OK"));
+    let _ = alert.runModal();
+}
+
+fn show_missing_permissions_alert(mtm: MainThreadMarker, missing_ax: bool, missing_mic: bool) {
+    let (title, body) =
+        permission_alert_copy(missing_ax, missing_mic, running_macos_is_27_3_or_later());
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Informational);
+    alert.setMessageText(&NSString::from_str(&title));
+    alert.setInformativeText(&NSString::from_str(&body));
     alert.addButtonWithTitle(&NSString::from_str("Open Settings"));
     alert.addButtonWithTitle(&NSString::from_str("Later"));
     let resp = alert.runModal();
@@ -2730,8 +2948,7 @@ fn show_missing_permissions_alert(mtm: MainThreadMarker, missing_ax: bool, missi
             open_system_settings(
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
             );
-        }
-        if missing_mic {
+        } else if missing_mic {
             open_system_settings(
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
             );
@@ -2812,6 +3029,9 @@ pub fn run() {
         search_query: String::new(),
         selected_codes: BTreeSet::new(),
         downloading: false,
+        pending_onboarding_permissions: false,
+        available_update: None,
+        checking_update: false,
     };
 
     if let (Some(active), Some(asr)) = (state.config.active_language.as_deref(), &state.asr) {
@@ -2834,12 +3054,16 @@ pub fn run() {
         state.start_permission_watcher();
     }
 
-    // Open onboarding window if no language pack is installed yet.
+    // Open onboarding window if no language pack is installed yet; defer permission alert until it closes.
     if installed.is_empty() {
+        state.pending_onboarding_permissions = true;
         state.open_language_window(mtm, true);
     } else if !ax_ok || mic_status == MicAuth::Denied {
         show_missing_permissions_alert(mtm, !ax_ok, mic_status == MicAuth::Denied);
     }
+
+    // Silent one-shot background update check on launch (menu item only, no popup).
+    state.start_update_check(false, mtm);
 
     APP_STATE.with(|slot| {
         *slot.borrow_mut() = Some(state);
@@ -2853,6 +3077,34 @@ mod tests {
     use super::*;
     use crate::hotkey::HotkeyStateMachine;
     use std::time::Instant;
+
+    #[test]
+    fn macos_version_threshold_matches_27_3() {
+        assert!(!is_macos_27_3_or_later(15, 7, 0));
+        assert!(!is_macos_27_3_or_later(27, 2, 9));
+        assert!(is_macos_27_3_or_later(27, 3, 0));
+        assert!(is_macos_27_3_or_later(27, 3, 1));
+        assert!(is_macos_27_3_or_later(28, 0, 0));
+    }
+
+    #[test]
+    fn permission_alert_copy_matches_running_macos_version() {
+        let (_, body_27) = permission_alert_copy(true, true, true);
+        assert!(body_27.contains("System & App Protection Override"));
+        assert!(body_27.contains("Click +"));
+        assert!(body_27.contains("Live Activity"));
+        assert!(body_27.contains("Unicode CGEvents"));
+        assert!(body_27.contains("AXValue"));
+        assert!(body_27.contains("Microphone"));
+        assert!(!body_27.contains("• Accessibility"));
+
+        let (_, body_old) = permission_alert_copy(true, false, false);
+        assert!(body_old.contains("• Accessibility"));
+        assert!(body_old.contains("Unicode CGEvents"));
+        assert!(body_old.contains("AXValue"));
+        assert!(!body_old.contains("System & App Protection Override"));
+        assert!(!body_old.contains("Live Activity"));
+    }
 
     #[test]
     fn launch_agent_plist_sets_malloc_large_cache_zero() {
