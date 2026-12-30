@@ -8,7 +8,7 @@ Hold **Right Option (`⌥`)** to dictate, release to transcribe and type into th
 
 ## Key Features
 
-- **Two-pass `tinyasr 0.1.0` pipeline**: Streams at `beam = 2` (`LIVE_BEAM = 2`) during speech for activity tracking and fallback, then runs a full-context `beam = 4` (`FINAL_BEAM = 4`) pass on stop with performance-core thread clamping (`hw.perflevel0.physicalcpu` clamped to `1..=4`).
+- **Two-pass `tinyasr 0.1.0` pipeline**: Streams at `beam = 4` (`LIVE_BEAM = 4`, selected by 91-clip realtime bench) during speech for activity tracking and fallback, with `FINAL_BEAM = 4` on CLI transcription and performance-core thread clamping (`hw.perflevel0.physicalcpu` clamped to `1..=4`).
 - **Silero VAD end-of-turn**: Standalone `silero_vad.onnx` hysteresis tracker (`0.5` on / `0.35` off, 32 ms frames) arms after `320 ms` of speech and auto-stops hands-free dictation after `2.2 s` of silence (optionally pressing `Return`). A separate `120 s` hard recording cap (`AsrEvent::MaxLengthStop`) finishes both push-to-talk and hands-free sessions cleanly without ever pressing `Return`.
 - **94 languages on demand**: Downloads only selected `.tzf.gz` packs from a pinned `TelegramMessenger/TinyASR` commit (37 deduplicated archives) plus `silero_vad.onnx.gz`, verified via streaming SHA-256 (`CommonCrypto`) before decompressing. Only one pack is kept loaded in RAM at a time.
 - **Tier 1 offline romanization**: Rule-based transliteration (`src/romanize.rs`) to Latin script for Indic/Brahmic (10 Unicode blocks including Telugu/Tenglish and Hindi/Hinglish), Cyrillic, Greek, Georgian, Armenian, Korean Hangul, Japanese Kana, and Ethiopic/Amharic. Togglable from the menu bar.

@@ -103,7 +103,7 @@ Base URL: `https://huggingface.co/TelegramMessenger/TinyASR/resolve/7a22af6ecb5b
 stateDiagram-v2
     state "ActiveSession (hush-asr)" as AS {
         [*] --> NoSession
-        NoSession --> Streaming: StartSession (LIVE_BEAM=2)
+        NoSession --> Streaming: StartSession (LIVE_BEAM=4)
         Streaming --> Streaming: PushPcmI16 (append pcm <= 120 s, note_activity)
         Streaming --> CapTriggered: utterance_pcm >= 1920000 (emit MaxLengthStop)
         CapTriggered --> CapTriggered: ignore queued PushPcmI16

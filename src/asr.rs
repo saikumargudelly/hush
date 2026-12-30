@@ -36,8 +36,8 @@ pub const AUTO_STOP_SILENCE_SAMPLES: usize = SAMPLE_RATE as usize * 2200 / 1000;
 /// Hard cap on utterance duration per session (120 s at 16 kHz).
 pub const MAX_UTTERANCE_SECS: usize = 120;
 pub const MAX_UTTERANCE_SAMPLES: usize = SAMPLE_RATE as usize * MAX_UTTERANCE_SECS;
-/// Beam width for live sessions (2 is ~2x faster than 4 on Apple Silicon with virtually identical WER).
-const LIVE_BEAM: usize = 2;
+/// Beam width for live sessions (selected by 91-clip realtime bench: -1.51 pt WER, +31.84 ms p95 vs beam 2).
+const LIVE_BEAM: usize = 4;
 /// Beam width for offline CLI transcription (`--cli-transcribe`).
 pub const FINAL_BEAM: usize = DEFAULT_BEAM;
 
@@ -1132,7 +1132,7 @@ mod tests {
 
     #[test]
     fn beam_widths_match_two_pass_config() {
-        assert_eq!(LIVE_BEAM, 2);
+        assert_eq!(LIVE_BEAM, 4);
         assert_eq!(FINAL_BEAM, 4);
     }
 

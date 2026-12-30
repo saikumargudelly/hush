@@ -52,7 +52,7 @@ Coordinates are converted from Accessibility top-left origin to AppKit bottom-le
 ## 4. Two-Pass Transcription & Final-Only Injection
 
 During active recording:
-- `hush-asr` feeds 16 kHz `f32` audio into `Session::push` at `LIVE_BEAM = 2` solely to refresh `SilenceTracker::note_activity()` (protecting quiet speakers from premature auto-stop) and accumulate `committed_raw` as a fallback. **No `AsrEvent::ApplyDiff` is emitted during live capture.**
+- `hush-asr` feeds 16 kHz `f32` audio into `Session::push` at `LIVE_BEAM = 4` solely to refresh `SilenceTracker::note_activity()` (protecting quiet speakers from premature auto-stop) and accumulate `committed_raw` as a fallback. **No `AsrEvent::ApplyDiff` is emitted during live capture.**
 - Audio is simultaneously appended to `utterance_pcm` (`Vec<f32>`), hard-capped at `MAX_UTTERANCE_SECS = 120` (`MAX_UTTERANCE_SAMPLES = 1_920_000`, ~7.7 MB at 16 kHz). Reaching the cap stops further appending, logs `vad_end reason=max_length`, skips Silero VAD, and emits a dedicated `AsrEvent::MaxLengthStop { session_id }` once. In **both** push-to-talk and hands-free modes, `decide_stop` immediately clears `recording`/`hands_free`, resets `HotkeyStateMachine`, drops the mic (clearing macOS's orange mic indicator), and finalizes with `press_enter = false` (enforced again in `asr.rs` for `reason == "max_length"`). A cap stop never presses `Return`, and a later key release or tap is ignored.
 
 When recording stops (`FinishSession`):
