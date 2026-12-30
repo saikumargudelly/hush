@@ -30,12 +30,12 @@ pub const VAD_CHUNK_SAMPLES: usize = 512;
 pub const MIN_SPEECH_SAMPLES: usize = SAMPLE_RATE as usize * 320 / 1000;
 /// Trailing silence duration (samples at 16 kHz) that stops hands-free dictation and presses Enter (2.2 s).
 pub const AUTO_STOP_SILENCE_SAMPLES: usize = SAMPLE_RATE as usize * 2200 / 1000;
-/// Hard cap on utterance PCM retained for the `beam = 4` second pass (120 s at 16 kHz, ~7.7 MB).
+/// Hard cap on utterance duration per session (120 s at 16 kHz).
 pub const MAX_UTTERANCE_SECS: usize = 120;
 pub const MAX_UTTERANCE_SAMPLES: usize = SAMPLE_RATE as usize * MAX_UTTERANCE_SECS;
 /// Beam width for live sessions (2 is ~2x faster than 4 on Apple Silicon with virtually identical WER).
 const LIVE_BEAM: usize = 2;
-/// Beam width for the full-context second pass run once when the utterance stops.
+/// Beam width for offline CLI transcription (`--cli-transcribe`).
 pub const FINAL_BEAM: usize = DEFAULT_BEAM;
 
 /// Sample-accurate Silero VAD silence detector used to auto-stop hands-free dictation and submit with Enter.
@@ -146,6 +146,10 @@ pub enum AsrEvent {
         code: String,
         message: String,
     },
+    /// Non-blocking status update from startup load or `dictionary.toml` hot reload.
+    DictionaryStatus {
+        error: Option<String>,
+    },
     /// Incremental live typing diff (send `backspaces` then type `append`).
     ApplyDiff {
         session_id: u64,
@@ -156,7 +160,7 @@ pub enum AsrEvent {
     SilenceAutoStop {
         session_id: u64,
     },
-    /// Fired once when `utterance_pcm` hits `MAX_UTTERANCE_SAMPLES`; never presses Return.
+    /// Fired once when session audio hits `MAX_UTTERANCE_SAMPLES`; never presses Return.
     MaxLengthStop {
         session_id: u64,
     },
@@ -187,18 +191,17 @@ struct LoadedModel {
 
 struct ActiveSession {
     id: u64,
-    lang: String,
     session: Session<'static>,
     vad_state: VadState,
     silence: SilenceTracker,
     postprocess: PostProcessOptions,
-    /// Full 16 kHz mono utterance retained until session stop for the `beam = 4` second pass.
-    utterance_pcm: Vec<f32>,
-    /// True once `utterance_pcm` reached `MAX_UTTERANCE_SAMPLES` and auto-finish was emitted.
+    /// Total 16 kHz mono samples accepted in this session (enforces `MAX_UTTERANCE_SAMPLES`).
+    total_samples: usize,
+    /// True once `total_samples` reached `MAX_UTTERANCE_SAMPLES` and auto-finish was emitted.
     cap_triggered: bool,
-    /// Raw committed text from the live session, retained only as fallback if pass 2 returns empty.
+    /// Accumulated committed transcript text (replaced in full on `Event::Replace`).
     committed_raw: String,
-    /// Latest partial text seen from `tinyasr`, used only to refresh silence activity tracking.
+    /// Latest normalized partial text seen from `tinyasr`, used to refresh silence activity tracking.
     last_partial_raw: String,
     /// Timestamp when Silero VAD triggered end-of-turn (if stopped automatically).
     vad_end: Option<Instant>,
@@ -254,7 +257,13 @@ impl Drop for AsrWorker {
 
 fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
     let dir = models_dir();
-    let mut postproc = PostProcessor::load(dictionary_path());
+    let (mut postproc, init_err) = PostProcessor::load_with_status(dictionary_path());
+    if let Some(message) = init_err {
+        eprintln!("[hush-postproc] {message}");
+        on_event(AsrEvent::DictionaryStatus {
+            error: Some(message),
+        });
+    }
     let mut loaded: Option<Box<LoadedModel>> = None;
     let mut vad: Option<Vad> = None;
     let mut active_lang: Option<String> = None;
@@ -342,6 +351,16 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                 trace,
             } => {
                 active_session = None;
+                match postproc.reload_if_changed() {
+                    Ok(true) => on_event(AsrEvent::DictionaryStatus { error: None }),
+                    Ok(false) => {}
+                    Err(message) => {
+                        eprintln!("[hush-postproc] {message}");
+                        on_event(AsrEvent::DictionaryStatus {
+                            error: Some(message),
+                        });
+                    }
+                }
                 let (Some(model_box), Some(lang)) = (loaded.as_ref(), active_lang.as_deref())
                 else {
                     on_event(AsrEvent::Final {
@@ -378,12 +397,11 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                 let session = Session::new(models_ref, &single_lang, opts);
                 active_session = Some(ActiveSession {
                     id: session_id,
-                    lang: lang.to_string(),
                     session,
                     vad_state: VadState::new(),
                     silence: SilenceTracker::new(),
                     postprocess,
-                    utterance_pcm: Vec::new(),
+                    total_samples: 0,
                     cap_triggered: false,
                     committed_raw: String::new(),
                     last_partial_raw: String::new(),
@@ -403,14 +421,12 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                     continue;
                 }
                 let f32_chunk: Vec<f32> = samples.iter().map(|&s| s as f32 / 32_768.0).collect();
-                let prev_len = sess.utterance_pcm.len();
-                let hit_cap = append_capped_pcm(
-                    &mut sess.utterance_pcm,
+                let (accepted_len, hit_cap) = consume_capped_samples(
+                    &mut sess.total_samples,
                     &mut sess.cap_triggered,
-                    &f32_chunk,
+                    f32_chunk.len(),
                     MAX_UTTERANCE_SAMPLES,
                 );
-                let accepted_len = sess.utterance_pcm.len() - prev_len;
                 let accepted = &f32_chunk[..accepted_len];
 
                 let events = sess.session.push(accepted);
@@ -422,15 +438,17 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                             sess.trace.asr_emit(1, false, &raw);
                             if !raw.is_empty() {
                                 sess.silence.note_activity();
-                                let first_join = words
-                                    .iter()
-                                    .find(|w| !w.text.is_empty())
-                                    .is_some_and(|w| w.join);
-                                if !sess.committed_raw.is_empty() && !first_join {
-                                    sess.committed_raw.push(' ');
-                                }
-                                sess.committed_raw.push_str(&raw);
+                                apply_commit_text(&mut sess.committed_raw, &words, false);
                             }
+                            sess.last_partial_raw.clear();
+                        }
+                        Event::Replace(words) => {
+                            let raw = join_words(&words);
+                            sess.trace.asr_emit(1, false, &raw);
+                            if !raw.is_empty() {
+                                sess.silence.note_activity();
+                            }
+                            apply_commit_text(&mut sess.committed_raw, &words, true);
                             sess.last_partial_raw.clear();
                         }
                         Event::Partial { open, tail } => {
@@ -439,12 +457,13 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                             partial_words.extend_from_slice(&tail);
                             let partial_raw = join_words(&partial_words);
                             sess.trace.asr_emit(1, false, &partial_raw);
-                            if !partial_raw.is_empty() && partial_raw != sess.last_partial_raw {
-                                sess.silence.note_activity();
-                                sess.last_partial_raw = partial_raw;
-                            }
+                            note_partial_activity(
+                                &partial_raw,
+                                &mut sess.last_partial_raw,
+                                &mut sess.silence,
+                            );
                         }
-                        Event::Replace(_) | Event::Language(_) | Event::Eou { .. } => {}
+                        Event::Language(_) | Event::Eou { .. } => {}
                     }
                 }
 
@@ -478,44 +497,16 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                         (finish_started, "manual")
                     }
                 };
-                let raw_final = loaded.as_ref().map_or_else(String::new, |model_box| {
-                    transcribe_buffer_full(&model_box.models, &sess.utterance_pcm, &sess.lang)
-                });
+                let finish_events = sess.session.finish();
+                apply_final_events(&mut sess.committed_raw, &finish_events);
                 let asr_final = Instant::now();
-                let full_text = if !raw_final.is_empty() {
-                    sess.trace.asr_emit(2, true, &raw_final);
-                    let pp_t0 = Instant::now();
-                    let processed = postproc.process(&raw_final, &sess.postprocess);
-                    sess.trace
-                        .postproc(&raw_final, &processed, pp_t0.elapsed().as_micros());
-                    finalize_transcript(&processed, &sess.postprocess)
-                } else {
-                    // Fall back to the live session if pass 2 returned no text.
-                    let mut remaining: Vec<Word> = Vec::new();
-                    for event in sess.session.finish() {
-                        if let Event::Commit(words) = event {
-                            remaining.extend(words);
-                        }
-                    }
-                    let tail_raw = join_words(&remaining);
-                    let mut combined_raw = std::mem::take(&mut sess.committed_raw);
-                    if !tail_raw.is_empty() {
-                        let first_join = remaining
-                            .iter()
-                            .find(|w| !w.text.is_empty())
-                            .is_some_and(|w| w.join);
-                        if !combined_raw.is_empty() && !first_join {
-                            combined_raw.push(' ');
-                        }
-                        combined_raw.push_str(&tail_raw);
-                    }
-                    sess.trace.asr_emit(1, true, &combined_raw);
-                    let pp_t0 = Instant::now();
-                    let processed = postproc.process(&combined_raw, &sess.postprocess);
-                    sess.trace
-                        .postproc(&combined_raw, &processed, pp_t0.elapsed().as_micros());
-                    finalize_transcript(&processed, &sess.postprocess)
-                };
+                let raw_final = std::mem::take(&mut sess.committed_raw);
+                sess.trace.asr_emit(1, true, &raw_final);
+                let pp_t0 = Instant::now();
+                let processed = postproc.process(&raw_final, &sess.postprocess);
+                sess.trace
+                    .postproc(&raw_final, &processed, pp_t0.elapsed().as_micros());
+                let full_text = finalize_transcript(&processed, &sess.postprocess);
                 let postproc_done = Instant::now();
                 if crate::diag::enabled() {
                     eprintln!(
@@ -534,7 +525,6 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                 } else {
                     String::new()
                 };
-                drop(sess.utterance_pcm);
                 drop(sess.session);
                 release_unused_heap_pages();
 
@@ -550,7 +540,6 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
 
             AsrCommand::CancelSession { session_id } => {
                 if let Some(sess) = active_session.take().filter(|s| s.id == session_id) {
-                    drop(sess.utterance_pcm);
                     drop(sess.session);
                     release_unused_heap_pages();
                     on_event(AsrEvent::Cancelled {
@@ -673,24 +662,78 @@ impl Drop for MappedFile {
     }
 }
 
-/// Append `chunk` into `pcm` up to `max_samples`. Returns `true` once when the cap is hit.
-fn append_capped_pcm(
-    pcm: &mut Vec<f32>,
-    cap_triggered: &mut bool,
-    chunk: &[f32],
-    max_samples: usize,
-) -> bool {
-    if *cap_triggered || chunk.is_empty() {
-        return false;
+/// Normalize a partial transcript for silence-activity comparison by stripping
+/// trailing ellipses, punctuation, and whitespace so preview flicker does not reset `SilenceTracker`.
+fn normalize_partial_for_activity(text: &str) -> String {
+    text.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || c.is_ascii_punctuation()
+            || matches!(c, '…' | '。' | '、' | '？' | '！')
+    })
+    .to_string()
+}
+
+fn note_partial_activity(
+    partial_raw: &str,
+    last_partial_norm: &mut String,
+    silence: &mut SilenceTracker,
+) {
+    let norm = normalize_partial_for_activity(partial_raw);
+    if !norm.is_empty() && norm != *last_partial_norm {
+        silence.note_activity();
+        *last_partial_norm = norm;
     }
-    let remaining = max_samples.saturating_sub(pcm.len());
-    let take = chunk.len().min(remaining);
-    pcm.extend_from_slice(&chunk[..take]);
-    if pcm.len() >= max_samples {
+}
+
+/// Apply `Event::Commit` (append) or `Event::Replace` (overwrite entire transcript).
+fn apply_commit_text(committed_raw: &mut String, words: &[Word], replace: bool) {
+    let raw = join_words(words);
+    if replace {
+        *committed_raw = raw;
+        return;
+    }
+    if raw.is_empty() {
+        return;
+    }
+    let first_join = words
+        .iter()
+        .find(|w| !w.text.is_empty())
+        .is_some_and(|w| w.join);
+    if !committed_raw.is_empty() && !first_join {
+        committed_raw.push(' ');
+    }
+    committed_raw.push_str(&raw);
+}
+
+fn apply_final_events(committed_raw: &mut String, events: &[Event]) {
+    for event in events {
+        match event {
+            Event::Commit(words) => apply_commit_text(committed_raw, words, false),
+            Event::Replace(words) => apply_commit_text(committed_raw, words, true),
+            Event::Partial { .. } | Event::Language(_) | Event::Eou { .. } => {}
+        }
+    }
+}
+
+/// Count `chunk_len` samples against `max_samples`. Returns `(accepted_len, hit_cap)`,
+/// where `hit_cap` is `true` only on the push that first reaches `max_samples`.
+fn consume_capped_samples(
+    total_samples: &mut usize,
+    cap_triggered: &mut bool,
+    chunk_len: usize,
+    max_samples: usize,
+) -> (usize, bool) {
+    if *cap_triggered || chunk_len == 0 {
+        return (0, false);
+    }
+    let remaining = max_samples.saturating_sub(*total_samples);
+    let accepted = chunk_len.min(remaining);
+    *total_samples = total_samples.saturating_add(accepted);
+    if *total_samples >= max_samples {
         *cap_triggered = true;
-        true
+        (accepted, true)
     } else {
-        false
+        (accepted, false)
     }
 }
 
@@ -719,25 +762,6 @@ fn release_unused_heap_pages() {
             let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
     }
-}
-
-/// Run `tinyasr`'s full-context `beam = 4` pass over the full buffer, relying on
-/// `tinyasr::Transcription`'s built-in Silero VAD and 0.8 s tail padding instead of
-/// RMS clipping so quiet word endings are preserved.
-pub fn transcribe_buffer_full(models: &Models, pcm: &[f32], lang_code: &str) -> String {
-    assert!(
-        !lang_code.trim().is_empty() && !lang_code.contains(','),
-        "tinyasr must always receive a single explicit language code"
-    );
-    if pcm.len() < SILENCE_WINDOW_SAMPLES * 2 {
-        return String::new();
-    }
-    let single_lang = [lang_code];
-    let mut all_words: Vec<Word> = Vec::new();
-    for piece in Transcription::new(models, pcm, &single_lang, FINAL_BEAM) {
-        all_words.extend(piece);
-    }
-    join_words(&all_words).trim().to_string()
 }
 
 /// Trim trailing silence using a lightweight RMS energy threshold, then run
@@ -1054,35 +1078,94 @@ mod tests {
     }
 
     #[test]
-    fn utterance_pcm_cap_stops_growth_and_triggers_once() {
+    fn sample_cap_stops_growth_and_triggers_once() {
         assert_eq!(MAX_UTTERANCE_SECS, 120);
         assert_eq!(MAX_UTTERANCE_SAMPLES, 1_920_000);
 
-        let mut pcm = Vec::new();
+        let mut total_samples = 0usize;
         let mut triggered = false;
         let max = 100;
 
-        assert!(!append_capped_pcm(
-            &mut pcm,
-            &mut triggered,
-            &[0.1; 60],
-            max
-        ));
-        assert_eq!(pcm.len(), 60);
+        assert_eq!(
+            consume_capped_samples(&mut total_samples, &mut triggered, 60, max),
+            (60, false)
+        );
+        assert_eq!(total_samples, 60);
         assert!(!triggered);
 
-        assert!(append_capped_pcm(&mut pcm, &mut triggered, &[0.2; 80], max));
-        assert_eq!(pcm.len(), max);
+        assert_eq!(
+            consume_capped_samples(&mut total_samples, &mut triggered, 80, max),
+            (40, true)
+        );
+        assert_eq!(total_samples, max);
         assert!(triggered);
 
-        // Subsequent pushes after hitting the cap neither grow the buffer nor re-trigger finalize.
-        assert!(!append_capped_pcm(
-            &mut pcm,
-            &mut triggered,
-            &[0.3; 50],
-            max
-        ));
-        assert_eq!(pcm.len(), max);
+        // Subsequent pushes after hitting the cap neither advance the counter nor re-trigger finalize.
+        assert_eq!(
+            consume_capped_samples(&mut total_samples, &mut triggered, 50, max),
+            (0, false)
+        );
+        assert_eq!(total_samples, max);
+    }
+
+    #[test]
+    fn multiple_commit_events_concatenate_across_push_and_finish() {
+        let mut committed_raw = String::new();
+        let word = |text: &str, join: bool| Word {
+            text: text.into(),
+            start: 0.0,
+            end: 0.1,
+            join,
+        };
+
+        // Simulated push() commits followed by finish() commits.
+        apply_final_events(
+            &mut committed_raw,
+            &[
+                Event::Commit(vec![word("hello", false), word("world", false)]),
+                Event::Commit(vec![word("!", true)]),
+            ],
+        );
+        apply_final_events(
+            &mut committed_raw,
+            &[
+                Event::Commit(vec![word("next", false)]),
+                Event::Commit(vec![word("sentence", false)]),
+            ],
+        );
+
+        assert_eq!(committed_raw, "hello world! next sentence");
+    }
+
+    #[test]
+    fn replace_during_finish_replaces_all_prior_committed_text() {
+        let mut committed_raw = String::new();
+        let word = |text: &str, join: bool| Word {
+            text: text.into(),
+            start: 0.0,
+            end: 0.1,
+            join,
+        };
+
+        apply_final_events(
+            &mut committed_raw,
+            &[
+                Event::Commit(vec![word("draft", false), word("one", false)]),
+                Event::Commit(vec![word("draft", false), word("two", false)]),
+            ],
+        );
+        assert_eq!(committed_raw, "draft one draft two");
+
+        apply_final_events(
+            &mut committed_raw,
+            &[Event::Replace(vec![
+                word("Final", false),
+                word("formatted", false),
+                word("transcript.", false),
+            ])],
+        );
+
+        assert_eq!(committed_raw, "Final formatted transcript.");
     }
 
     #[test]
@@ -1100,5 +1183,35 @@ mod tests {
             Some((AsrEvent::SilenceAutoStop { session_id: 7 }, "silence"))
         ));
         assert!(resolve_auto_stop_event(7, false, false).is_none());
+    }
+
+    #[test]
+    fn partial_ellipsis_and_punctuation_flicker_does_not_reset_silence_tracker() {
+        let mut tracker = SilenceTracker::new();
+        let mut last_norm = String::new();
+        let frame = VAD_CHUNK_SAMPLES; // 512 samples = 32 ms
+
+        note_partial_activity("hello world", &mut last_norm, &mut tracker);
+        assert_eq!(last_norm, "hello world");
+
+        // Accumulate 2.176 s (68 frames) of silence.
+        for _ in 0..68 {
+            assert!(!tracker.observe_probability(frame, 0.05));
+        }
+
+        // Flickering trailing ellipses, punctuation, and whitespace must not reset silence.
+        for flicker in [
+            "hello world...",
+            "hello world.",
+            "hello world, ",
+            "hello world… ",
+            "...",
+            "hello world",
+        ] {
+            note_partial_activity(flicker, &mut last_norm, &mut tracker);
+        }
+
+        // One more 32 ms silent frame crosses 2.2 s and triggers immediately.
+        assert!(tracker.observe_probability(frame, 0.05));
     }
 }

@@ -258,7 +258,7 @@ fn decide_stop(
 
 #[derive(Debug)]
 enum UiEvent {
-    Hotkey(HotkeyAction),
+    Hotkey(HotkeyAction, Instant),
     Asr(AsrEvent),
     FocusLost {
         session_id: u64,
@@ -1290,6 +1290,19 @@ define_class!(
             }
         }
 
+        #[unsafe(method(onToggleBuiltinLoanwords:))]
+        fn on_toggle_builtin_loanwords(&self, _sender: Option<&AnyObject>) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                APP_STATE.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.config.builtin_loanwords = !state.config.builtin_loanwords;
+                        let _ = save_config(&state.config);
+                        state.rebuild_menu(mtm);
+                    }
+                });
+            }
+        }
+
         #[unsafe(method(onToggleLaunchAtLogin:))]
         fn on_toggle_launch_at_login(&self, _sender: Option<&AnyObject>) {
             if let Some(mtm) = MainThreadMarker::new() {
@@ -1532,6 +1545,7 @@ struct AppState {
     // Update checker state (one-shot on startup + manual menu action, no polling).
     available_update: Option<ReleaseInfo>,
     checking_update: bool,
+    dictionary_error: Option<String>,
 }
 
 thread_local! {
@@ -1683,6 +1697,24 @@ impl AppState {
         });
         menu.addItem(&auto_punct_item);
 
+        let loanwords_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str("Normalize Loanwords (Beta)"),
+                Some(sel!(onToggleBuiltinLoanwords:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe {
+            loanwords_item.setTarget(Some(&*self.handler));
+        }
+        loanwords_item.setState(if self.config.builtin_loanwords {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        menu.addItem(&loanwords_item);
+
         let launch_login_item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
@@ -1713,6 +1745,38 @@ impl AppState {
             dict_item.setTarget(Some(&*self.handler));
         }
         menu.addItem(&dict_item);
+
+        if let Some(err) = &self.dictionary_error {
+            let warn_item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str("⚠ Dictionary Error — Open Dictionary…"),
+                    Some(sel!(onOpenDictionary:)),
+                    &NSString::from_str(""),
+                )
+            };
+            unsafe {
+                warn_item.setTarget(Some(&*self.handler));
+            }
+            menu.addItem(&warn_item);
+
+            let first_line = err.lines().next().unwrap_or("Invalid dictionary.toml");
+            let truncated: String = if first_line.chars().count() > 72 {
+                format!("  {}…", first_line.chars().take(72).collect::<String>())
+            } else {
+                format!("  {first_line}")
+            };
+            let detail_item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str(&truncated),
+                    None,
+                    &NSString::from_str(""),
+                )
+            };
+            detail_item.setEnabled(false);
+            menu.addItem(&detail_item);
+        }
 
         let copy_last_item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -1843,15 +1907,15 @@ impl AppState {
 
     fn handle_event(&mut self, event: UiEvent, mtm: MainThreadMarker) -> Option<PendingAlert> {
         match event {
-            UiEvent::Hotkey(action) => match action {
+            UiEvent::Hotkey(action, at) => match action {
                 HotkeyAction::StartPushToTalk => {
                     if !self.recording {
-                        self.start_dictation(false, mtm);
+                        self.start_dictation(false, at, mtm);
                     }
                 }
                 HotkeyAction::StartHandsFree => {
                     if !self.recording {
-                        self.start_dictation(true, mtm);
+                        self.start_dictation(true, at, mtm);
                     } else {
                         // Upgraded from initial tap into hands-free mode.
                         self.hands_free = true;
@@ -1872,6 +1936,10 @@ impl AppState {
                 }
                 AsrEvent::LanguageError { code, message } => {
                     eprintln!("[hush-asr] failed to load {code}: {message}");
+                    self.rebuild_menu(mtm);
+                }
+                AsrEvent::DictionaryStatus { error } => {
+                    self.dictionary_error = error;
                     self.rebuild_menu(mtm);
                 }
                 AsrEvent::ApplyDiff {
@@ -2141,7 +2209,7 @@ impl AppState {
             .ok();
     }
 
-    fn start_dictation(&mut self, hands_free: bool, mtm: MainThreadMarker) {
+    fn start_dictation(&mut self, hands_free: bool, t0: Instant, mtm: MainThreadMarker) {
         if self.recording {
             return;
         }
@@ -2157,6 +2225,7 @@ impl AppState {
             request_mic_permission();
         }
 
+        let mic_start = Instant::now();
         let (capture, mut cons) = match AudioCapture::start() {
             Ok(pair) => pair,
             Err(err) => {
@@ -2167,16 +2236,26 @@ impl AppState {
                 return;
             }
         };
+        let mic_done = Instant::now();
 
-        self.expected_app = capture_frontmost_app();
-        self.pending_leading_space = !is_terminal_or_ide(
-            self.expected_app
-                .as_ref()
-                .and_then(|a| a.bundle_id.as_deref()),
-        ) && needs_leading_space();
+        let expected_app = capture_frontmost_app();
+        let pending_leading_space =
+            !is_terminal_or_ide(expected_app.as_ref().and_then(|a| a.bundle_id.as_deref()))
+                && needs_leading_space();
+        let ax_done = Instant::now();
+
+        self.expected_app = expected_app;
+        self.pending_leading_space = pending_leading_space;
         self.session_counter += 1;
         let session_id = self.session_counter;
         let trace = UtteranceTrace::start();
+        if crate::diag::enabled() {
+            eprintln!(
+                "[hush-coldstart] session={session_id} mic_open_ms={:.2} ax_probe_ms={:.2}",
+                mic_done.duration_since(mic_start).as_secs_f64() * 1000.0,
+                ax_done.duration_since(mic_done).as_secs_f64() * 1000.0,
+            );
+        }
         self.active_session_id = Some(session_id);
         self.active_trace = Some(trace);
         self.focus_lost_session_id = None;
@@ -2192,6 +2271,7 @@ impl AppState {
                 remove_fillers: self.config.remove_fillers,
                 romanize_output: self.config.romanize_output,
                 auto_punctuation: self.config.auto_punctuation,
+                builtin_loanwords: self.config.builtin_loanwords,
                 language_code: Some(active_lang),
                 bundle_id: self.expected_app.as_ref().and_then(|a| a.bundle_id.clone()),
             };
@@ -2210,8 +2290,31 @@ impl AppState {
             .name("hush-audio-pump".into())
             .spawn(move || {
                 let mut batch = Vec::with_capacity(1024);
+                let mut logged_first_pcm = false;
+                let mut logged_first_nonzero = false;
+                let mut record_sample = |s: i16| {
+                    if !logged_first_pcm {
+                        logged_first_pcm = true;
+                        if crate::diag::enabled() {
+                            eprintln!(
+                                "[hush-coldstart] session={session_id} first_pcm_ms={:.2}",
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            );
+                        }
+                    }
+                    if !logged_first_nonzero && s != 0 {
+                        logged_first_nonzero = true;
+                        if crate::diag::enabled() {
+                            eprintln!(
+                                "[hush-coldstart] session={session_id} first_nonzero_ms={:.2}",
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            );
+                        }
+                    }
+                };
                 while !stop_thread.load(Ordering::Acquire) {
                     while let Some(s) = cons.try_pop() {
+                        record_sample(s);
                         batch.push(s);
                         if batch.len() >= 640 {
                             break;
@@ -2230,6 +2333,7 @@ impl AppState {
                 }
                 // Flush any remaining samples captured before stop.
                 while let Some(s) = cons.try_pop() {
+                    record_sample(s);
                     batch.push(s);
                 }
                 if !batch.is_empty() {
@@ -2273,6 +2377,11 @@ impl AppState {
         // clears the orange mic indicator right away.
         if let Some(mut cap) = self.audio.take() {
             cap.stop();
+            let dropped = cap.dropped_samples();
+            if crate::diag::enabled() {
+                let sid = self.active_session_id.unwrap_or(0);
+                eprintln!("[hush-audio] session={sid} dropped_samples={dropped}");
+            }
         }
         self.hud_view.set_rms_handle(None);
         self.recording = false;
@@ -2465,7 +2574,7 @@ impl AppState {
     }
 
     fn start_hotkey_listener(&mut self) {
-        match HotkeyListener::start(|action| enqueue_ui_event(UiEvent::Hotkey(action))) {
+        match HotkeyListener::start(|action, at| enqueue_ui_event(UiEvent::Hotkey(action, at))) {
             Ok(hk) => self.hotkey = Some(hk),
             Err(err) => eprintln!("[hush-hotkey] {err}"),
         }
@@ -3032,6 +3141,7 @@ pub fn run() {
         pending_onboarding_permissions: false,
         available_update: None,
         checking_update: false,
+        dictionary_error: None,
     };
 
     if let (Some(active), Some(asr)) = (state.config.active_language.as_deref(), &state.asr) {
