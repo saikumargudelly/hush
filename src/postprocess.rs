@@ -167,6 +167,14 @@ impl Default for PostProcessor {
     }
 }
 
+/// Output of `PostProcessor::process_with_meta`, including whether the first
+/// non-whitespace token originated from a dictionary/loanword/vocab/regex replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessedText {
+    pub text: String,
+    pub leading_is_replacement: bool,
+}
+
 impl PostProcessor {
     /// Load and compile `dictionary.toml`, returning any parse/compile error so callers
     /// can surface a non-blocking warning instead of failing silently at startup.
@@ -456,12 +464,22 @@ impl PostProcessor {
         self.replacement_count > 0 || !self.regex_rules.is_empty()
     }
 
+    /// Process `text` and return only the resulting string.
+    pub fn process(&mut self, text: &str, opts: &PostProcessOptions) -> String {
+        self.process_with_meta(text, opts).text
+    }
+
     /// Process `text` through Pass 1 (pre-romanization `AhoCorasick` + inline space/punctuation
     /// cleanup), optional Tier-1 romanization, Pass 2 (post-romanization `AhoCorasick` on
-    /// non-replacement spans only), quote/auto-punctuation cleanup, and Pass 3 (`RegexSet` rules).
-    pub fn process(&mut self, text: &str, opts: &PostProcessOptions) -> String {
+    /// non-replacement spans only), quote/auto-punctuation cleanup,
+    /// and Pass 3 (`RegexSet` rules), also reporting whether the first non-whitespace token
+    /// came from a replacement.
+    pub fn process_with_meta(&mut self, text: &str, opts: &PostProcessOptions) -> ProcessedText {
         if text.is_empty() {
-            return String::new();
+            return ProcessedText {
+                text: String::new(),
+                leading_is_replacement: false,
+            };
         }
         let preserve_exact_casing = is_terminal_or_ide(opts.bundle_id.as_deref());
         let remove_stutters =
@@ -657,21 +675,42 @@ impl PostProcessor {
             out
         };
 
+        let mut leading_is_replacement = post_segments
+            .iter()
+            .flat_map(|(s, prot)| s.chars().map(move |ch| (ch, *prot)))
+            .find(|(ch, _)| !ch.is_whitespace())
+            .is_some_and(|(_, prot)| prot);
+
         if self.regex_set.is_empty() {
-            return cleaned;
+            return ProcessedText {
+                text: cleaned,
+                leading_is_replacement,
+            };
         }
         let matches = self.regex_set.matches(&cleaned);
         if !matches.matched_any() {
-            return cleaned;
+            return ProcessedText {
+                text: cleaned,
+                leading_is_replacement,
+            };
         }
-        let mut current = Cow::Owned(cleaned);
+        let mut current: Cow<'_, str> = Cow::Owned(cleaned);
         for idx in matches.iter() {
             let rule = &self.regex_rules[idx];
+            if !leading_is_replacement
+                && let Some(first_idx) = current.char_indices().find(|&(_, c)| !c.is_whitespace()).map(|(i, _)| i)
+                && rule.regex.find_iter(&current).any(|m| m.start() <= first_idx && m.end() > first_idx)
+            {
+                leading_is_replacement = true;
+            }
             if let Cow::Owned(replaced) = rule.regex.replace_all(&current, rule.replace.as_str()) {
                 current = Cow::Owned(replaced);
             }
         }
-        current.into_owned()
+        ProcessedText {
+            text: current.into_owned(),
+            leading_is_replacement,
+        }
     }
 }
 
@@ -790,6 +829,47 @@ pub fn apply_newline_policy(text: &str, policy: NewlinePolicy) -> String {
         out.push(ch);
     }
     out
+}
+
+/// Compute sentence-end state from raw ASR text BEFORE post-processing strips punctuation.
+/// Trailing `"..."` (or `'…'`) means continuation (`false`); a single `.`, `?`, `!`, `\n`,
+/// or spoken terminator (`question mark`, `exclamation mark`/`point`, `period`, `new line`,
+/// `new paragraph`) means sentence end (`true`).
+pub fn raw_ended_sentence(raw: &str) -> bool {
+    let trimmed = raw.trim_end_matches([' ', '\t', '\r']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.ends_with("...") || trimmed.ends_with('…') {
+        return false;
+    }
+    if matches!(trimmed.chars().last(), Some('.' | '?' | '!' | '\n')) {
+        return true;
+    }
+    let lower = trimmed
+        .trim_end_matches([',', ';', ':'])
+        .trim_end()
+        .to_ascii_lowercase();
+    for phrase in [
+        "question mark",
+        "exclamation mark",
+        "exclamation point",
+        "new paragraph",
+        "new line",
+        "period",
+    ] {
+        if let Some(prefix) = lower.strip_suffix(phrase) {
+            let boundary_ok = prefix.is_empty()
+                || prefix
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !is_adjacent_word_char(c, false));
+            if boundary_ok {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Apply final whole-dictation formatting (strip trailing period on single-sentence chat messages,
@@ -1798,6 +1878,29 @@ mod tests {
         };
         assert_eq!(finalize_transcript("ls\n\npwd", &term), "ls pwd");
         assert_eq!(finalize_transcript("ls\n\npwd", &notes), "ls\n\npwd");
+    }
+
+    #[test]
+    fn raw_ended_sentence_checks_ellipsis_first_then_single_terminators() {
+        assert!(!raw_ended_sentence("Wait..."));
+        assert!(!raw_ended_sentence("Wait... "));
+        assert!(!raw_ended_sentence("Wait…"));
+        assert!(!raw_ended_sentence("hello world"));
+        assert!(!raw_ended_sentence(""));
+        assert!(raw_ended_sentence("Done."));
+        assert!(raw_ended_sentence("Done.  "));
+        assert!(raw_ended_sentence("Ready?"));
+        assert!(raw_ended_sentence("Great!"));
+        assert!(raw_ended_sentence("hello\n"));
+        // Spoken terminators and newline commands must not be treated as mid-sentence.
+        assert!(raw_ended_sentence("Ready question mark"));
+        assert!(raw_ended_sentence("Done period"));
+        assert!(raw_ended_sentence("hello new line"));
+        assert!(raw_ended_sentence("hello new paragraph"));
+        assert!(raw_ended_sentence("Great exclamation mark"));
+        assert!(raw_ended_sentence("Done, period,"));
+        // Word-boundary check: must not trigger on a word merely ending in "period".
+        assert!(!raw_ended_sentence("superperiod"));
     }
 
     #[test]

@@ -17,7 +17,9 @@ use objc2_foundation::{NSArray, NSData, NSString};
 
 use crate::diag::UtteranceTrace;
 use crate::models_manifest::DEFAULT_PASTE_FALLBACK_CHARS;
-use crate::postprocess::{NewlinePolicy, apply_newline_policy, newline_policy};
+use crate::postprocess::{
+    NewlinePolicy, apply_newline_policy, is_chat_app, is_terminal_or_ide, newline_policy,
+};
 
 /// Marker UTI recognized by macOS clipboard managers to skip recording transient pasteboard writes.
 pub const TRANSIENT_PASTEBOARD_TYPE: &str = "org.nspasteboard.TransientType";
@@ -240,32 +242,191 @@ unsafe fn element_bounds(element: CFTypeRef) -> Option<AxRect> {
     }
 }
 
-/// Returns true if a single leading space should be prepended before dictating into the
-/// currently focused Accessibility text element. Fails silently (`false`) when the app
-/// does not expose `AXValue` / `AXSelectedTextRange`.
-pub fn needs_leading_space() -> bool {
+/// Maximum trailing text kept for heuristic AX continuation matching.
+pub const MAX_CONTINUATION_SUFFIX_CHARS: usize = 32;
+/// Maximum idle gap between back-to-back dictations eligible for continuation join.
+pub const CONTINUATION_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Allowlisted function words that may be lowercased when continuing mid-sentence.
+const CONTINUATION_FUNCTION_WORDS: &[&str] = &[
+    "and", "but", "or", "so", "nor", "yet", "because", "which", "that", "who", "whom", "whose",
+    "where", "when", "while", "if", "then", "for", "to", "with", "of", "in", "on", "at", "from",
+    "by", "as", "about", "into", "onto", "upon", "over", "under", "after", "before", "since",
+    "until", "unless", "though", "although", "whereas", "whether", "than",
+];
+
+/// Retained `AXUIElement` token kept on the main thread for `CFEqual` identity comparison.
+pub struct AxElementRef(CFTypeRef);
+
+impl AxElementRef {
+    /// Safety: `raw` must be a valid non-null `AXUIElement` with +1 retain count owned by caller.
+    unsafe fn from_owned(raw: CFTypeRef) -> Self {
+        Self(raw)
+    }
+
+    pub fn same_element(&self, other: &AxElementRef) -> bool {
+        unsafe { CFEqual(self.0, other.0) != 0 }
+    }
+}
+
+impl Clone for AxElementRef {
+    fn clone(&self) -> Self {
+        let retained = unsafe { CFRetain(self.0) };
+        Self(retained)
+    }
+}
+
+impl Drop for AxElementRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct CaretContext {
+    pub needs_leading_space: bool,
+    pub caret_utf16_pos: Option<isize>,
+    pub text_before_caret: Option<String>,
+    pub element: Option<AxElementRef>,
+}
+
+/// Snapshot stored on the main thread to heuristically confirm back-to-back continuation.
+pub struct ContinuationState {
+    pub pid: i32,
+    pub element: AxElementRef,
+    pub expected_caret_utf16: isize,
+    pub suffix: String,
+    pub ended_at: Instant,
+    pub ended_sentence: bool,
+}
+
+pub fn tail_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    s.chars().skip(count - max_chars).collect()
+}
+
+/// Heuristically confirm continuation using all required signals (no global mouse/key tap).
+#[allow(clippy::too_many_arguments)]
+pub fn is_continuation_match(
+    elapsed: Duration,
+    current_pid: Option<i32>,
+    current_bundle_id: Option<&str>,
+    elements_equal: bool,
+    current_caret_utf16: Option<isize>,
+    current_text_before_caret: Option<&str>,
+    prev_pid: i32,
+    prev_expected_caret_utf16: isize,
+    prev_suffix: &str,
+) -> bool {
+    if elapsed > CONTINUATION_TIMEOUT {
+        return false;
+    }
+    if is_chat_app(current_bundle_id) || is_terminal_or_ide(current_bundle_id) {
+        return false;
+    }
+    if current_pid != Some(prev_pid) || !elements_equal {
+        return false;
+    }
+    if current_caret_utf16 != Some(prev_expected_caret_utf16) {
+        return false;
+    }
+    if prev_suffix.is_empty() {
+        return false;
+    }
+    current_text_before_caret.is_some_and(|before| before.ends_with(prev_suffix))
+}
+
+/// Lowercase the leading word only when continuing mid-sentence, the leading word did not
+/// come from a dictionary/vocab/regex replacement, and the word is in
+/// `CONTINUATION_FUNCTION_WORDS` (never acronyms, camelCase, or `"I"`).
+pub fn apply_continuation_join(
+    text: &str,
+    ended_sentence: bool,
+    leading_is_replacement: bool,
+) -> String {
+    if ended_sentence || leading_is_replacement || text.is_empty() {
+        return text.to_string();
+    }
+    let lead_ws = text
+        .char_indices()
+        .find(|&(_, ch)| !ch.is_whitespace())
+        .map(|(idx, _)| idx);
+    let Some(word_start) = lead_ws else {
+        return text.to_string();
+    };
+    let rest = &text[word_start..];
+    let word_end = word_start
+        + rest
+            .char_indices()
+            .find(|&(_, ch)| !ch.is_alphabetic())
+            .map(|(idx, _)| idx)
+            .unwrap_or(rest.len());
+    let word = &text[word_start..word_end];
+    if word.is_empty() {
+        return text.to_string();
+    }
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return text.to_string();
+    };
+    if !first.is_uppercase() {
+        return text.to_string();
+    }
+    // Leave ALL-CAPS acronyms and internal-uppercase terms untouched.
+    if chars.any(|c| c.is_uppercase()) {
+        return text.to_string();
+    }
+    let lower = word.to_ascii_lowercase();
+    if !CONTINUATION_FUNCTION_WORDS.contains(&lower.as_str()) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..word_start]);
+    out.push_str(&lower);
+    out.push_str(&text[word_end..]);
+    out
+}
+
+/// Capture leading-space decision, caret UTF-16 position, trailing text before caret, and
+/// focused `AXUIElement` identity in a single Accessibility round-trip.
+pub fn capture_caret_context() -> CaretContext {
     unsafe {
         let sys = AXUIElementCreateSystemWide();
         if sys.is_null() {
-            return false;
+            return CaretContext::default();
         }
         let focused = copy_ax_attr(sys, "AXFocusedUIElement");
         CFRelease(sys);
         if focused.is_null() {
-            return false;
+            return CaretContext::default();
         }
 
-        let result = element_needs_leading_space(focused);
-        CFRelease(focused);
-        result
+        let ctx = caret_context_for_element(focused);
+        CaretContext {
+            element: Some(AxElementRef::from_owned(focused)),
+            ..ctx
+        }
     }
 }
 
-unsafe fn element_needs_leading_space(element: CFTypeRef) -> bool {
+/// Returns true if a single leading space should be prepended before dictating into the
+/// currently focused Accessibility text element. Fails silently (`false`) when the app
+/// does not expose `AXValue` / `AXSelectedTextRange`.
+#[allow(dead_code)]
+pub fn needs_leading_space() -> bool {
+    capture_caret_context().needs_leading_space
+}
+
+unsafe fn caret_context_for_element(element: CFTypeRef) -> CaretContext {
     unsafe {
         let range_val = copy_ax_attr(element, "AXSelectedTextRange");
         if range_val.is_null() {
-            return false;
+            return CaretContext::default();
         }
         let mut range = CFRangeRaw {
             location: 0,
@@ -277,22 +438,60 @@ unsafe fn element_needs_leading_space(element: CFTypeRef) -> bool {
             (&mut range as *mut CFRangeRaw).cast(),
         );
         CFRelease(range_val);
-        if !ok || range.location <= 0 {
-            return false;
+        if !ok || range.location < 0 {
+            return CaretContext::default();
         }
 
         let value_val = copy_ax_attr(element, "AXValue");
         if value_val.is_null() {
-            return false;
+            return CaretContext {
+                caret_utf16_pos: Some(range.location),
+                ..CaretContext::default()
+            };
         }
         if CFGetTypeID(value_val) != CFString::type_id() {
             CFRelease(value_val);
-            return false;
+            return CaretContext {
+                caret_utf16_pos: Some(range.location),
+                ..CaretContext::default()
+            };
         }
         let cf_text = CFString::wrap_under_create_rule(value_val.cast());
         let text = cf_text.to_string();
-        should_prepend_leading_space(&text, range.location)
+        let needs_space = should_prepend_leading_space(&text, range.location);
+        let text_before = slice_before_utf16_caret(&text, range.location, MAX_CONTINUATION_SUFFIX_CHARS);
+        CaretContext {
+            needs_leading_space: needs_space,
+            caret_utf16_pos: Some(range.location),
+            text_before_caret: text_before,
+            element: None,
+        }
     }
+}
+
+fn slice_before_utf16_caret(value: &str, caret_utf16_pos: isize, max_chars: usize) -> Option<String> {
+    if caret_utf16_pos < 0 {
+        return None;
+    }
+    let target = caret_utf16_pos as usize;
+    let mut utf16_pos = 0usize;
+    let mut byte_end = 0usize;
+    for (idx, ch) in value.char_indices() {
+        if utf16_pos == target {
+            byte_end = idx;
+            break;
+        }
+        let next_pos = utf16_pos + ch.len_utf16();
+        if next_pos > target {
+            return None;
+        }
+        utf16_pos = next_pos;
+        byte_end = idx + ch.len_utf8();
+    }
+    if utf16_pos != target {
+        return None;
+    }
+    Some(tail_chars(&value[..byte_end], max_chars))
 }
 
 /// Pure decision helper for smart leading space using `AXSelectedTextRange.location` (UTF-16 index).
@@ -1894,6 +2093,8 @@ unsafe extern "C" {
 #[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+    fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> u8;
     fn CFDataGetTypeID() -> usize;
     fn CFDataGetLength(the_data: CFTypeRef) -> isize;
     fn CFDataGetBytePtr(the_data: CFTypeRef) -> *const u8;
@@ -2414,6 +2615,175 @@ mod tests {
             Some(&chrome),
             NewlinePolicy::ShiftReturn
         ));
+    }
+
+    #[test]
+    fn continuation_match_requires_all_signals_and_lowercases_allowlist_only() {
+        assert!(is_continuation_match(
+            Duration::from_secs(5),
+            Some(10),
+            Some("com.apple.TextEdit"),
+            true,
+            Some(12),
+            Some("Hello world..."),
+            10,
+            12,
+            "world..."
+        ));
+        // Any single mismatch disables continuation.
+        assert!(!is_continuation_match(
+            Duration::from_secs(21),
+            Some(10),
+            Some("com.apple.TextEdit"),
+            true,
+            Some(12),
+            Some("Hello world..."),
+            10,
+            12,
+            "world..."
+        ));
+        assert!(!is_continuation_match(
+            Duration::from_secs(5),
+            Some(11),
+            Some("com.apple.TextEdit"),
+            true,
+            Some(12),
+            Some("Hello world..."),
+            10,
+            12,
+            "world..."
+        ));
+        assert!(!is_continuation_match(
+            Duration::from_secs(5),
+            Some(10),
+            Some("com.apple.TextEdit"),
+            false,
+            Some(12),
+            Some("Hello world..."),
+            10,
+            12,
+            "world..."
+        ));
+        assert!(!is_continuation_match(
+            Duration::from_secs(5),
+            Some(10),
+            Some("com.apple.TextEdit"),
+            true,
+            Some(13),
+            Some("Hello world..."),
+            10,
+            12,
+            "world..."
+        ));
+        assert!(!is_continuation_match(
+            Duration::from_secs(5),
+            Some(10),
+            Some("com.apple.TextEdit"),
+            true,
+            Some(12),
+            None,
+            10,
+            12,
+            "world..."
+        ));
+        assert!(!is_continuation_match(
+            Duration::from_secs(5),
+            Some(10),
+            Some("com.tinyspeck.slackmacgap"),
+            true,
+            Some(12),
+            Some("Hello world..."),
+            10,
+            12,
+            "world..."
+        ));
+        assert!(!is_continuation_match(
+            Duration::from_secs(5),
+            Some(10),
+            Some("com.apple.Terminal"),
+            true,
+            Some(12),
+            Some("Hello world..."),
+            10,
+            12,
+            "world..."
+        ));
+        // Changed suffix, missing caret position, and IDE exclusions must disable continuation.
+        assert!(!is_continuation_match(
+            Duration::from_secs(5),
+            Some(10),
+            Some("com.apple.TextEdit"),
+            true,
+            Some(12),
+            Some("different!"),
+            10,
+            12,
+            "world..."
+        ));
+        assert!(!is_continuation_match(
+            Duration::from_secs(5),
+            Some(10),
+            Some("com.apple.TextEdit"),
+            true,
+            None,
+            Some("Hello world..."),
+            10,
+            12,
+            "world..."
+        ));
+        for ide in ["com.microsoft.VSCode", "com.jetbrains.intellij"] {
+            assert!(!is_continuation_match(
+                Duration::from_secs(5),
+                Some(10),
+                Some(ide),
+                true,
+                Some(12),
+                Some("Hello world..."),
+                10,
+                12,
+                "world..."
+            ));
+        }
+
+        // Allowlisted function words lowercase only when continuing mid-sentence.
+        assert_eq!(
+            apply_continuation_join("And then we ship", false, false),
+            "and then we ship"
+        );
+        assert_eq!(
+            apply_continuation_join(" Because it works", false, false),
+            " because it works"
+        );
+        assert_eq!(
+            apply_continuation_join("And then we ship", true, false),
+            "And then we ship"
+        );
+        // Leading replacement preserves its explicit casing even during continuation.
+        assert_eq!(
+            apply_continuation_join("And then we ship", false, true),
+            "And then we ship"
+        );
+        // Non-allowlisted words, "I", "I'm", acronyms, and camelCase stay untouched.
+        assert_eq!(
+            apply_continuation_join("Alice arrived", false, false),
+            "Alice arrived"
+        );
+        assert_eq!(
+            apply_continuation_join("I think so", false, false),
+            "I think so"
+        );
+        assert_eq!(
+            apply_continuation_join("I'm ready", false, false),
+            "I'm ready"
+        );
+        assert_eq!(
+            apply_continuation_join("API call", false, false),
+            "API call"
+        );
+        assert_eq!(
+            apply_continuation_join("TinyDictate", false, false),
+            "TinyDictate"
+        );
     }
 
     #[test]

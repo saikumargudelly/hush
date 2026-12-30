@@ -31,8 +31,9 @@ use crate::hotkey::{
     HotkeyAction, HotkeyListener, is_accessibility_trusted, prompt_accessibility_permission,
 };
 use crate::inject::{
-    ActiveApp, TypeWorker, capture_frontmost_app, copy_to_clipboard, focused_input_rect,
-    needs_leading_space,
+    ActiveApp, CaretContext, ContinuationState, MAX_CONTINUATION_SUFFIX_CHARS, TypeWorker,
+    apply_continuation_join, capture_caret_context, capture_frontmost_app, copy_to_clipboard,
+    focused_input_rect, is_continuation_match, tail_chars,
 };
 use crate::models_manifest::{
     AppConfig, DownloadProgress, DownloadStage, LANGUAGES, VAD_LOCAL_FILE, VAD_PACK_BYTES,
@@ -40,7 +41,9 @@ use crate::models_manifest::{
     installed_languages_in, is_language_installed_in, is_pack_installed_in, load_config,
     models_dir, remove_pack, save_config, total_download_bytes,
 };
-use crate::postprocess::{PostProcessOptions, ensure_dictionary_file, is_terminal_or_ide};
+use crate::postprocess::{
+    PostProcessOptions, ensure_dictionary_file, is_chat_app, is_terminal_or_ide,
+};
 use crate::updates::{ReleaseInfo, check_latest_release};
 
 const INDICATOR_W: f64 = 68.0;
@@ -1664,6 +1667,9 @@ struct AppState {
     recent_dictations: VecDeque<String>,
     expected_app: Option<ActiveApp>,
     pending_leading_space: bool,
+    continuation: Option<ContinuationState>,
+    pending_continuation: Option<bool>,
+    pending_caret: Option<CaretContext>,
     audio: Option<AudioCapture>,
     audio_pump: Option<AudioPumpHandle>,
 
@@ -2174,10 +2180,20 @@ impl AppState {
                     session_id,
                     backspaces,
                     mut append,
+                    leading_is_replacement,
                 } => {
                     if self.active_session_id == Some(session_id)
                         && self.focus_lost_session_id != Some(session_id)
                     {
+                        if let Some(ended_sentence) = self.pending_continuation
+                            && !append.is_empty()
+                        {
+                            append = apply_continuation_join(
+                                &append,
+                                ended_sentence,
+                                leading_is_replacement,
+                            );
+                        }
                         if self.pending_leading_space && !append.is_empty() {
                             self.pending_leading_space = false;
                             if !append.starts_with(char::is_whitespace) {
@@ -2212,6 +2228,8 @@ impl AppState {
                     full_text,
                     press_enter,
                     had_text,
+                    raw_ended_sentence,
+                    leading_is_replacement,
                 } => {
                     if self.active_session_id != Some(session_id) {
                         return None;
@@ -2220,17 +2238,29 @@ impl AppState {
                     let trace = self.active_trace.take();
                     let prepend_space = self.pending_leading_space;
                     self.pending_leading_space = false;
+                    let pending_cont = self.pending_continuation.take();
+                    let start_caret = self.pending_caret.take();
                     let expected = self.expected_app.take();
                     if had_text {
                         self.record_dictation(&full_text, mtm);
                     }
                     if self.focus_lost_session_id == Some(session_id) {
                         self.focus_lost_session_id = None;
+                        self.continuation = None;
                         if had_text {
                             copy_to_clipboard(&full_text);
                         }
                         self.hide_indicator();
                         return None;
+                    }
+                    if let Some(ended_sentence) = pending_cont
+                        && !append.is_empty()
+                    {
+                        append = apply_continuation_join(
+                            &append,
+                            ended_sentence,
+                            leading_is_replacement,
+                        );
                     }
                     if prepend_space
                         && !append.is_empty()
@@ -2238,6 +2268,28 @@ impl AppState {
                     {
                         append.insert(0, ' ');
                     }
+                    let bundle_id = expected.as_ref().and_then(|a| a.bundle_id.as_deref());
+                    self.continuation = if had_text
+                        && !press_enter
+                        && !is_chat_app(bundle_id)
+                        && !is_terminal_or_ide(bundle_id)
+                        && let Some(exp) = &expected
+                        && let Some(caret) = start_caret
+                        && let Some(el) = caret.element
+                        && let Some(start_pos) = caret.caret_utf16_pos
+                    {
+                        Some(ContinuationState {
+                            pid: exp.pid,
+                            element: el,
+                            expected_caret_utf16: start_pos
+                                + append.encode_utf16().count() as isize,
+                            suffix: tail_chars(&append, MAX_CONTINUATION_SUFFIX_CHARS),
+                            ended_at: Instant::now(),
+                            ended_sentence: raw_ended_sentence,
+                        })
+                    } else {
+                        None
+                    };
                     self.last_finalized_session = had_text.then(|| (session_id, full_text.clone()));
                     if let Some(typer) = &self.typer {
                         if had_text {
@@ -2468,13 +2520,34 @@ impl AppState {
         let mic_done = Instant::now();
 
         let expected_app = capture_frontmost_app();
+        let expected_bundle = expected_app.as_ref().and_then(|a| a.bundle_id.as_deref());
+        let caret_ctx = capture_caret_context();
         let pending_leading_space =
-            !is_terminal_or_ide(expected_app.as_ref().and_then(|a| a.bundle_id.as_deref()))
-                && needs_leading_space();
+            !is_terminal_or_ide(expected_bundle) && caret_ctx.needs_leading_space;
+        let pending_continuation = self.continuation.take().and_then(|prev| {
+            let elements_equal = match (&caret_ctx.element, Some(&prev.element)) {
+                (Some(cur_el), Some(prev_el)) => cur_el.same_element(prev_el),
+                _ => false,
+            };
+            is_continuation_match(
+                t0.saturating_duration_since(prev.ended_at),
+                expected_app.as_ref().map(|a| a.pid),
+                expected_bundle,
+                elements_equal,
+                caret_ctx.caret_utf16_pos,
+                caret_ctx.text_before_caret.as_deref(),
+                prev.pid,
+                prev.expected_caret_utf16,
+                &prev.suffix,
+            )
+            .then_some(prev.ended_sentence)
+        });
         let ax_done = Instant::now();
 
         self.expected_app = expected_app;
         self.pending_leading_space = pending_leading_space;
+        self.pending_continuation = pending_continuation;
+        self.pending_caret = Some(caret_ctx);
         self.session_counter += 1;
         let session_id = self.session_counter;
         let trace = UtteranceTrace::start();
@@ -2697,6 +2770,9 @@ impl AppState {
         }
         self.expected_app = None;
         self.pending_leading_space = false;
+        self.continuation = None;
+        self.pending_continuation = None;
+        self.pending_caret = None;
         self.hide_indicator();
     }
 
@@ -3381,6 +3457,9 @@ pub fn run() {
         recent_dictations: VecDeque::new(),
         expected_app: None,
         pending_leading_space: false,
+        continuation: None,
+        pending_continuation: None,
+        pending_caret: None,
         audio: None,
         audio_pump: None,
         waveform_timer: None,

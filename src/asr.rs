@@ -14,7 +14,7 @@ use crate::diag::UtteranceTrace;
 use crate::models_manifest::{VAD_LOCAL_FILE, find_language, is_language_installed_in, models_dir};
 use crate::postprocess::{
     NewlinePolicy, PostProcessOptions, PostProcessor, apply_newline_policy, dictionary_path,
-    finalize_transcript, newline_policy,
+    finalize_transcript, newline_policy, raw_ended_sentence,
 };
 
 /// RMS energy threshold for trailing-silence trimming (~-40 dBFS).
@@ -158,6 +158,8 @@ pub enum AsrEvent {
         session_id: u64,
         backspaces: usize,
         append: String,
+        /// True when the leading non-whitespace token came from a replacement.
+        leading_is_replacement: bool,
     },
     /// Fired once when silence exceeds `AUTO_STOP_SILENCE_SAMPLES` after speech.
     SilenceAutoStop {
@@ -179,6 +181,10 @@ pub enum AsrEvent {
         press_enter: bool,
         /// True if any text was emitted during the session (so Enter never fires on empty speech).
         had_text: bool,
+        /// Sentence-end state computed from raw ASR text before post-processing stripped punctuation.
+        raw_ended_sentence: bool,
+        /// True when the leading non-whitespace token came from a dictionary/vocab/regex replacement.
+        leading_is_replacement: bool,
     },
     Cancelled {
         session_id: u64,
@@ -376,6 +382,8 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                         full_text: String::new(),
                         press_enter: false,
                         had_text: false,
+                        raw_ended_sentence: false,
+                        leading_is_replacement: false,
                     });
                     continue;
                 };
@@ -387,6 +395,8 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                         full_text: String::new(),
                         press_enter: false,
                         had_text: false,
+                        raw_ended_sentence: false,
+                        leading_is_replacement: false,
                     });
                     continue;
                 }
@@ -527,9 +537,12 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                 );
                 let asr_final = Instant::now();
                 let raw_final = std::mem::take(&mut sess.committed_raw);
+                let ended_sentence = raw_ended_sentence(&raw_final);
                 sess.trace.asr_emit(1, true, &raw_final);
                 let pp_t0 = Instant::now();
-                let processed = postproc.process(&raw_final, &sess.postprocess);
+                let processed_meta = postproc.process_with_meta(&raw_final, &sess.postprocess);
+                let processed = processed_meta.text;
+                let leading_is_replacement = processed_meta.leading_is_replacement;
                 sess.trace
                     .postproc(&raw_final, &processed, pp_t0.elapsed().as_micros());
                 let full_text = finalize_transcript(&processed, &sess.postprocess);
@@ -561,6 +574,8 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                     full_text,
                     press_enter,
                     had_text,
+                    raw_ended_sentence: ended_sentence,
+                    leading_is_replacement,
                 });
             }
 
@@ -1433,4 +1448,126 @@ mod tests {
         assert!(!tracked.contains("  "));
         assert!(!pending);
     }
+
+    #[test]
+    fn continuation_across_live_commits_replace_first_word_and_finish_matches_typed() {
+        let word = |text: &str, join: bool| Word {
+            text: text.into(),
+            start: 0.0,
+            end: 0.0,
+            join,
+        };
+        let policy = NewlinePolicy::PlainReturn;
+        let opts = PostProcessOptions {
+            language_code: Some("en".into()),
+            bundle_id: Some("com.apple.TextEdit".into()),
+            ..Default::default()
+        };
+        let mut postproc = PostProcessor::default();
+
+        // Previous utterance ended with ellipsis => continuation (ended_sentence = false).
+        let ended_sentence = raw_ended_sentence("Wait...");
+        assert!(!ended_sentence);
+
+        // Next utterance: live commit "And", commit "then", Replace rewriting first word "But", then FinishSession "we go."
+        let mut tracked = String::new();
+        let mut pending = false;
+        let mut typed = String::new();
+        for ev in [
+            Event::Commit(vec![word("And", false)]),
+            Event::Commit(vec![word("then", false)]),
+            Event::Replace(vec![word("But", false), word("then", false)]),
+            Event::Commit(vec![word("we", false), word("go.", false)]),
+        ] {
+            let prev = tracked.clone();
+            apply_final_events_with_policy(&mut tracked, &mut pending, &[ev], policy);
+            let (bs, add) = compute_text_diff(&prev, &tracked);
+            for _ in 0..bs {
+                typed.pop();
+            }
+            typed.push_str(&add);
+        }
+        assert_eq!(tracked, "But then we go.");
+        assert_eq!(typed, tracked);
+
+        let processed = postproc.process_with_meta(&tracked, &opts);
+        let finalized = finalize_transcript(&processed.text, &opts);
+        let joined = crate::inject::apply_continuation_join(
+            &finalized,
+            ended_sentence,
+            processed.leading_is_replacement,
+        );
+        assert_eq!(joined, "but then we go.");
+        // Reconciling live tracked text with final joined output matches exact backspaces.
+        let (bs, add) = compute_text_diff(&tracked, &joined);
+        for _ in 0..bs {
+            typed.pop();
+        }
+        typed.push_str(&add);
+        assert_eq!(typed, joined);
+    }
+
+    #[test]
+    fn replacement_producing_and_during_continuation_preserves_casing_across_live_replace_and_finish()
+     {
+        let word = |text: &str, join: bool| Word {
+            text: text.into(),
+            start: 0.0,
+            end: 0.0,
+            join,
+        };
+        let policy = NewlinePolicy::PlainReturn;
+        let mut postproc = PostProcessor::from_toml(
+            r#"
+[replacements]
+"ampersand" = "And"
+"#,
+        )
+        .unwrap();
+        let opts = PostProcessOptions {
+            language_code: Some("en".into()),
+            bundle_id: Some("com.apple.TextEdit".into()),
+            ..Default::default()
+        };
+        let ended_sentence = raw_ended_sentence("Wait...");
+        assert!(!ended_sentence);
+
+        let mut raw_tracked = String::new();
+        let mut pending = false;
+        let mut typed = String::new();
+        let mut screen_tracked = String::new();
+
+        // Exercise live commit, live Replace, and FinishSession step by step.
+        for ev in [
+            Event::Commit(vec![word("ampersand", false)]),
+            Event::Commit(vec![word("then", false)]),
+            Event::Replace(vec![
+                word("ampersand", false),
+                word("then", false),
+                word("we", false),
+                word("ship.", false),
+            ]),
+        ] {
+            apply_final_events_with_policy(&mut raw_tracked, &mut pending, &[ev], policy);
+            let meta = postproc.process_with_meta(&raw_tracked, &opts);
+            assert!(meta.leading_is_replacement);
+            let fin = finalize_transcript(&meta.text, &opts);
+            let desired = crate::inject::apply_continuation_join(
+                &fin,
+                ended_sentence,
+                meta.leading_is_replacement,
+            );
+            let (bs, add) = compute_text_diff(&screen_tracked, &desired);
+            for _ in 0..bs {
+                typed.pop();
+            }
+            typed.push_str(&add);
+            screen_tracked = desired;
+        }
+
+        assert_eq!(screen_tracked, "And then we ship.");
+        assert_eq!(typed, screen_tracked);
+
+    }
+
 }
