@@ -5,6 +5,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and vers
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-30
+
+### Added
+- Opt-in native-script English loanword normalization (`builtin_loanwords = false` by default, **Normalize Loanwords (Beta)** menu toggle) with a Telugu (`te`) table (`src/loanwords.rs`) matched before romanization so it works with `romanize_output` both on and off, plus a tested single-suffix allowlist handling optional ZWNJ/ZWJ joiners (`డిస్కషన్‌లో` → `discussionలో` / `discussionlo`).
+- Language-scoped dictionary rules via `[lang.<code>.replacements]` in `dictionary.toml`, taking precedence over global `[replacements]` and built-in loanwords (overriding/disabling a built-in stem inherits its suffix matching; exact `key = key` disables the built-in so it romanizes normally).
+- Zero-restart `dictionary.toml` hot reload via `mtime` check on session start, with a non-focus-stealing **`⚠ Dictionary Error — Open Dictionary…`** menu-bar warning (emitted on both startup load errors and reload errors, keeping previous valid rules active).
+- Hotkey-to-PCM cold-start instrumentation under `HUSH_DIAG=1` (`mic_open_ms`, `ax_probe_ms`, `first_pcm_ms`, `first_nonzero_ms`) and lock-free `dropped_samples` ring-buffer counter (`src/audio.rs`, `src/hotkey.rs`, `src/hud.rs`).
+- Multi-process real-time ASR benchmark example (`examples/bench_asr.rs`) comparing `current`, `session-b2`, and `session-b4` modes.
+
+### Changed
+- **Single-session paste restore & safer paste sequence (`src/inject.rs`):** replaced per-paste detached `hush-pb-restore` threads with a single serialized `PasteRestoreSlot` (`RESTORE_DELAY = 750 ms`), enforced Write → Wait for physical Right Option (keycode 61) release → Re-verify PID → Post `Cmd+V` order, preserved user copies made between quick pastes, and cached `CGEventSource` on `RealTypeBackend`.
+- **Session-only `FinishSession` (`src/asr.rs`):** removed the Pass-2 `Transcription::new` full-buffer re-decode (which dropped most of long Telugu utterances and added ~1 s stop latency), handled `Event::Replace` alongside `Event::Commit`, and replaced the ~7.7 MB `utterance_pcm` buffer with a `total_samples` counter for the 120 s cap.
+- **Faster cold-start (`src/hud.rs`):** moved `AudioCapture::start()` ahead of frontmost-app capture and AX `needs_leading_space()` probe (~30–63 ms saved per dictation on verified logs).
+- **Global `[replacements]` now also runs after romanization** (so rules like `"diskashan" = "discussion"` work without `[[regex]]`). If a global rule written for English happens to match a romanized non-Latin word, move it into `[lang.en.replacements]`. Note: a romanized rule cannot override a built-in loanword because built-ins match in native script first — override built-ins using the native-script key.
+- **Tighter Indic word boundaries:** `is_adjacent_word_char` now treats Indic virama, nukta, ZWNJ (`\u{200C}`), and ZWJ (`\u{200D}`) as word continuation characters across all 10 supported Indic scripts so dictionary rules and fillers never split conjuncts or nukta forms.
+- **Known beta limits (`builtin_loanwords`):** stacked suffixes (e.g., `డిస్కషన్లలో`, `డిస్కషన్లకు`) are not matched by the single-suffix list, and changed stems (e.g., `మీటింగుకి` vs `మీటింగ్`) require separate entries.
+
+### Fixed
+- Normalized `Event::Partial` text (stripping trailing ellipses, punctuation, and whitespace) before updating `SilenceTracker` so preview flicker during silence does not prevent hands-free auto-stop (`src/asr.rs`).
+
 ## [0.1.2] - 2026-12-28
 
 ### Added

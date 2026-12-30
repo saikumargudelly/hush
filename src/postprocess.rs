@@ -1,26 +1,35 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use aho_corasick::{AhoCorasick, Input, MatchKind};
 use regex::{Regex, RegexSet};
 use serde::Deserialize;
 
+use crate::loanwords;
 use crate::models_manifest::app_support_dir;
 use crate::romanize::{has_romanizable_chars, romanize_text};
 
 const STARTER_DICTIONARY: &str = r#"# Hush Personal Dictionary, Fillers & Regex Rules
-# Compiled once at startup. Restart Hush after saving edits.
+# Automatically reloads on your next dictation after saving (no restart needed).
 #
 # fillers = ["um", "uh", "erm", "hmm"]
 #
 # [replacements]
+# Global replacements match both native/raw output and post-romanization text.
 # "typewarker" = "TypeWorker"
 # "TNSRSR" = "tinyasr"
 # "makeois" = "macOS"
 # "get up" = "GitHub"
 # "sha" = "SHA-256"
+#
+# [lang.te.replacements]
+# Language-scoped rules take precedence over global rules and built-in loanwords.
+# To override or disable a built-in loanword, use its native-script key:
+# "డిస్కషన్" = "డిస్కషన్"
 #
 # [[regex]]
 # pattern = '\b(\d+)\.O\.O\b'
@@ -70,12 +79,20 @@ const IDE_OR_TERMINAL_BUNDLE_IDS: &[&str] = &[
     "com.google.antigravity",
 ];
 
+#[derive(Debug, Default, Deserialize)]
+struct RawLangRules {
+    #[serde(default)]
+    replacements: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawConfig {
     #[serde(default = "default_fillers")]
     fillers: Vec<String>,
     #[serde(default)]
     replacements: BTreeMap<String, String>,
+    #[serde(default)]
+    lang: BTreeMap<String, RawLangRules>,
     #[serde(default)]
     regex: Vec<RawRegexRule>,
 }
@@ -91,9 +108,22 @@ fn default_fillers() -> Vec<String> {
 }
 
 enum RuleAction {
-    Replacement(String),
+    Replacement { text: String, allow_suffix: bool },
     Filler,
     Command(&'static str),
+}
+
+struct CompiledMatcher {
+    matcher: Option<AhoCorasick>,
+    actions: Vec<RuleAction>,
+}
+
+struct CachedMatchers {
+    lang_code: Option<String>,
+    builtin_loanwords: bool,
+    pre: CompiledMatcher,
+    post: CompiledMatcher,
+    suffixes: &'static [&'static str],
 }
 
 struct RegexRule {
@@ -101,40 +131,127 @@ struct RegexRule {
     replace: String,
 }
 
-/// Precompiled single-pass text post-processor:
-/// - Pass 1: one `AhoCorasick` (`ascii_case_insensitive`, `LeftmostLongest`) scan handling
-///   `[replacements]`, `fillers`, and spoken commands while collapsing spaces and fixing
-///   punctuation spacing inline inside a reusable `scratch` buffer.
-/// - Pass 2: `RegexSet` fast gate running only matching `[[regex]]` rules.
+/// Precompiled text post-processor:
+/// - Pass 1 (pre-romanization): one `AhoCorasick` (`ascii_case_insensitive`, `LeftmostLongest`)
+///   scan for user language/global replacements, opt-in native-script built-in loanwords
+///   (with suffix allowlist), fillers, and spoken commands.
+/// - Optional Tier-1 romanization on non-replacement segments only.
+/// - Pass 2 (post-romanization): user language/global replacements on non-replacement segments
+///   only (zero chaining/cycles).
+/// - Quote/auto-punctuation cleanup.
+/// - Pass 3: `RegexSet` fast gate running only matching `[[regex]]` rules.
 pub struct PostProcessor {
-    matcher: Option<AhoCorasick>,
-    actions: Vec<RuleAction>,
+    raw_fillers: Vec<String>,
+    raw_replacements: BTreeMap<String, String>,
+    raw_lang_replacements: BTreeMap<String, BTreeMap<String, String>>,
     regex_set: RegexSet,
     regex_rules: Vec<RegexRule>,
     replacement_count: usize,
+    source_path: Option<PathBuf>,
+    last_modified: Option<SystemTime>,
+    cached: Option<CachedMatchers>,
     scratch: String,
-    romanize_scratch: String,
 }
 
 impl Default for PostProcessor {
     fn default() -> Self {
-        Self::from_parts(&default_fillers(), BTreeMap::new(), Vec::new())
-            .expect("default PostProcessor rules must compile")
+        Self::from_parts(
+            &default_fillers(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .expect("default PostProcessor rules must compile")
     }
 }
 
 impl PostProcessor {
-    /// Load and compile `dictionary.toml` once at startup, falling back to defaults if missing or invalid.
-    pub fn load(path: impl AsRef<Path>) -> Self {
+    /// Load and compile `dictionary.toml`, returning any parse/compile error so callers
+    /// can surface a non-blocking warning instead of failing silently at startup.
+    pub fn load_with_status(path: impl AsRef<Path>) -> (Self, Option<String>) {
         let path = path.as_ref();
-        let Ok(text) = fs::read_to_string(path) else {
-            return Self::default();
+        let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return (Self::default_with_source(path, None), None);
+            }
+            Err(err) => {
+                let msg = format!("read {}: {err}", path.display());
+                return (Self::default_with_source(path, mtime), Some(msg));
+            }
         };
         match Self::from_toml(&text) {
-            Ok(proc) => proc,
+            Ok(mut proc) => {
+                proc.source_path = Some(path.to_path_buf());
+                proc.last_modified = mtime;
+                (proc, None)
+            }
+            Err(err) => (
+                Self::default_with_source(path, mtime),
+                Some(format!("{}: {err}", path.display())),
+            ),
+        }
+    }
+
+    /// Load and compile `dictionary.toml`, falling back to defaults if missing or invalid.
+    #[cfg(test)]
+    pub fn load(path: impl AsRef<Path>) -> Self {
+        let (proc, err) = Self::load_with_status(path);
+        if let Some(err) = err {
+            eprintln!("[hush-postproc] failed to load: {err}");
+        }
+        proc
+    }
+
+    fn default_with_source(path: &Path, mtime: Option<SystemTime>) -> Self {
+        Self {
+            source_path: Some(path.to_path_buf()),
+            last_modified: mtime,
+            ..Self::default()
+        }
+    }
+
+    /// Check `dictionary.toml` `mtime` and recompile if changed.
+    /// Returns `Ok(true)` if reloaded, `Ok(false)` if unchanged, or `Err(msg)` if invalid
+    /// (preserving the previous valid rules and recording the failing `mtime`).
+    pub fn reload_if_changed(&mut self) -> Result<bool, String> {
+        let Some(path) = self.source_path.clone() else {
+            return Ok(false);
+        };
+        let current_mtime = match fs::metadata(&path) {
+            Ok(meta) => meta.modified().ok(),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if self.last_modified.is_none() {
+                    return Ok(false);
+                }
+                *self = Self::default_with_source(&path, None);
+                return Ok(true);
+            }
+            Err(err) => return Err(format!("stat {}: {err}", path.display())),
+        };
+        if current_mtime == self.last_modified {
+            return Ok(false);
+        }
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
             Err(err) => {
-                eprintln!("[hush-postproc] failed to load {}: {err}", path.display());
-                Self::default()
+                self.last_modified = current_mtime;
+                return Err(format!("read {}: {err}", path.display()));
+            }
+        };
+        match Self::from_toml(&text) {
+            Ok(mut fresh) => {
+                fresh.source_path = Some(path);
+                fresh.last_modified = current_mtime;
+                *self = fresh;
+                Ok(true)
+            }
+            Err(err) => {
+                // Keep previous valid rules active, but advance mtime so we don't repeat
+                // the same error on every dictation until the user edits the file again.
+                self.last_modified = current_mtime;
+                Err(format!("{}: {err}", path.display()))
             }
         }
     }
@@ -142,62 +259,26 @@ impl PostProcessor {
     pub fn from_toml(text: &str) -> Result<Self, String> {
         let raw: RawConfig =
             toml::from_str(text).map_err(|e| format!("parse dictionary.toml: {e}"))?;
-        Self::from_parts(&raw.fillers, raw.replacements, raw.regex)
+        let lang_replacements = raw
+            .lang
+            .into_iter()
+            .map(|(code, rules)| (code.to_ascii_lowercase(), rules.replacements))
+            .collect();
+        Self::from_parts(&raw.fillers, raw.replacements, lang_replacements, raw.regex)
     }
 
     fn from_parts(
         fillers: &[String],
         replacements: BTreeMap<String, String>,
+        lang_replacements: BTreeMap<String, BTreeMap<String, String>>,
         regex_defs: Vec<RawRegexRule>,
     ) -> Result<Self, String> {
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut patterns: Vec<String> = Vec::new();
-        let mut actions: Vec<RuleAction> = Vec::new();
-        let mut replacement_count = 0usize;
-
-        for (raw_key, value) in replacements {
-            let key = raw_key.trim();
-            if key.is_empty() {
-                continue;
-            }
-            let lower = key.to_ascii_lowercase();
-            if seen.insert(lower) {
-                patterns.push(key.to_string());
-                actions.push(RuleAction::Replacement(value));
-                replacement_count += 1;
-            }
-        }
-
-        for raw_filler in fillers {
-            let filler = raw_filler.trim();
-            if filler.is_empty() {
-                continue;
-            }
-            let lower = filler.to_ascii_lowercase();
-            if seen.insert(lower) {
-                patterns.push(filler.to_string());
-                actions.push(RuleAction::Filler);
-            }
-        }
-
-        for &(phrase, replacement) in SPOKEN_COMMANDS {
-            if seen.insert(phrase.to_string()) {
-                patterns.push(phrase.to_string());
-                actions.push(RuleAction::Command(replacement));
-            }
-        }
-
-        let matcher = if patterns.is_empty() {
-            None
-        } else {
-            Some(
-                AhoCorasick::builder()
-                    .ascii_case_insensitive(true)
-                    .match_kind(MatchKind::LeftmostLongest)
-                    .build(&patterns)
-                    .map_err(|e| format!("build AhoCorasick matcher: {e}"))?,
-            )
-        };
+        let replacement_count = replacements.keys().filter(|k| !k.trim().is_empty()).count()
+            + lang_replacements
+                .values()
+                .flat_map(|m| m.keys())
+                .filter(|k| !k.trim().is_empty())
+                .count();
 
         let mut regex_patterns = Vec::with_capacity(regex_defs.len());
         let mut regex_rules = Vec::with_capacity(regex_defs.len());
@@ -214,22 +295,168 @@ impl PostProcessor {
             RegexSet::new(&regex_patterns).map_err(|e| format!("compile RegexSet: {e}"))?;
 
         Ok(Self {
-            matcher,
-            actions,
+            raw_fillers: fillers.to_vec(),
+            raw_replacements: replacements,
+            raw_lang_replacements: lang_replacements,
             regex_set,
             regex_rules,
             replacement_count,
+            source_path: None,
+            last_modified: None,
+            cached: None,
             scratch: String::with_capacity(256),
-            romanize_scratch: String::new(),
         })
+    }
+
+    fn ensure_matchers(
+        &mut self,
+        language_code: Option<&str>,
+        builtin_loanwords: bool,
+    ) -> &CachedMatchers {
+        let norm_lang = language_code.map(|c| c.to_ascii_lowercase());
+        let needs_rebuild = self
+            .cached
+            .as_ref()
+            .is_none_or(|c| c.lang_code != norm_lang || c.builtin_loanwords != builtin_loanwords);
+        if needs_rebuild {
+            let table = if builtin_loanwords {
+                language_code.and_then(loanwords::table_for_language)
+            } else {
+                None
+            };
+            let builtin_keys: BTreeSet<&str> = table
+                .map(|t| t.entries.iter().map(|&(k, _)| k).collect())
+                .unwrap_or_default();
+            let suffixes = table.map_or(&[][..], |t| t.suffixes);
+
+            let mut pre_seen: BTreeSet<String> = BTreeSet::new();
+            let mut pre_patterns: Vec<String> = Vec::new();
+            let mut pre_actions: Vec<RuleAction> = Vec::new();
+
+            let mut post_seen: BTreeSet<String> = BTreeSet::new();
+            let mut post_patterns: Vec<String> = Vec::new();
+            let mut post_actions: Vec<RuleAction> = Vec::new();
+
+            let mut insert_user_rule = |raw_key: &str, value: &str| {
+                let key = raw_key.trim();
+                if key.is_empty() {
+                    return;
+                }
+                let lower = key.to_ascii_lowercase();
+                let is_builtin = builtin_keys.contains(key);
+                if is_builtin && key == value {
+                    // Exact equality on a built-in stem disables it completely (drop from
+                    // both matchers and protect nothing so it romanizes identically to off).
+                    pre_seen.insert(lower.clone());
+                    post_seen.insert(lower);
+                    return;
+                }
+                if pre_seen.insert(lower.clone()) {
+                    pre_patterns.push(key.to_string());
+                    pre_actions.push(RuleAction::Replacement {
+                        text: value.to_string(),
+                        allow_suffix: is_builtin,
+                    });
+                }
+                if !is_builtin && post_seen.insert(lower) {
+                    post_patterns.push(key.to_string());
+                    post_actions.push(RuleAction::Replacement {
+                        text: value.to_string(),
+                        allow_suffix: false,
+                    });
+                }
+            };
+
+            // Precedence: user lang (exact then primary subtag) > user global > built-in loanwords.
+            if let Some(code_lower) = norm_lang.as_deref() {
+                if let Some(map) = self.raw_lang_replacements.get(code_lower) {
+                    for (k, v) in map {
+                        insert_user_rule(k, v);
+                    }
+                }
+                let primary = code_lower.split(['-', '_']).next().unwrap_or("");
+                if primary != code_lower
+                    && let Some(map) = self.raw_lang_replacements.get(primary)
+                {
+                    for (k, v) in map {
+                        insert_user_rule(k, v);
+                    }
+                }
+            }
+            for (k, v) in &self.raw_replacements {
+                insert_user_rule(k, v);
+            }
+            if let Some(t) = table {
+                for &(key, val) in t.entries {
+                    let lower = key.to_ascii_lowercase();
+                    if pre_seen.insert(lower) {
+                        pre_patterns.push(key.to_string());
+                        pre_actions.push(RuleAction::Replacement {
+                            text: val.to_string(),
+                            allow_suffix: true,
+                        });
+                    }
+                }
+            }
+
+            for raw_filler in &self.raw_fillers {
+                let filler = raw_filler.trim();
+                if filler.is_empty() {
+                    continue;
+                }
+                let lower = filler.to_ascii_lowercase();
+                if pre_seen.insert(lower) {
+                    pre_patterns.push(filler.to_string());
+                    pre_actions.push(RuleAction::Filler);
+                }
+            }
+
+            for &(phrase, replacement) in SPOKEN_COMMANDS {
+                if pre_seen.insert(phrase.to_string()) {
+                    pre_patterns.push(phrase.to_string());
+                    pre_actions.push(RuleAction::Command(replacement));
+                }
+            }
+
+            let pre = CompiledMatcher {
+                matcher: (!pre_patterns.is_empty()).then(|| {
+                    AhoCorasick::builder()
+                        .ascii_case_insensitive(true)
+                        .match_kind(MatchKind::LeftmostLongest)
+                        .build(&pre_patterns)
+                        .expect("validated pre AhoCorasick matcher must build")
+                }),
+                actions: pre_actions,
+            };
+            let post = CompiledMatcher {
+                matcher: (!post_patterns.is_empty()).then(|| {
+                    AhoCorasick::builder()
+                        .ascii_case_insensitive(true)
+                        .match_kind(MatchKind::LeftmostLongest)
+                        .build(&post_patterns)
+                        .expect("validated post AhoCorasick matcher must build")
+                }),
+                actions: post_actions,
+            };
+
+            self.cached = Some(CachedMatchers {
+                lang_code: norm_lang,
+                builtin_loanwords,
+                pre,
+                post,
+                suffixes,
+            });
+        }
+        self.cached.as_ref().expect("matcher cache initialized")
     }
 
     pub fn has_custom_rules(&self) -> bool {
         self.replacement_count > 0 || !self.regex_rules.is_empty()
     }
 
-    /// Process `text` through Pass 1 (`AhoCorasick` + inline space/punctuation cleanup),
-    /// optional Tier-1 romanization, and Pass 2 (`RegexSet`-gated structural rules).
+    /// Process `text` through Pass 1 (pre-romanization `AhoCorasick` + inline space/punctuation
+    /// cleanup), optional Tier-1 romanization, Pass 2 (post-romanization `AhoCorasick` on
+    /// non-replacement spans only), quote/auto-punctuation cleanup, and Pass 3 (`RegexSet` rules).
     pub fn process(&mut self, text: &str, opts: &PostProcessOptions) -> String {
         if text.is_empty() {
             return String::new();
@@ -237,26 +464,42 @@ impl PostProcessor {
         let preserve_exact_casing = is_terminal_or_ide(opts.bundle_id.as_deref());
         let remove_stutters =
             opts.remove_fillers && is_english_language(opts.language_code.as_deref());
-        self.scratch.clear();
-        let mut protected_ranges: Vec<(usize, usize)> = Vec::new();
+        self.ensure_matchers(opts.language_code.as_deref(), opts.builtin_loanwords);
+        let cached = self.cached.as_ref().expect("matcher cache initialized");
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        let mut repl_ranges: Vec<(usize, usize)> = Vec::new();
         let mut cap_next = false;
         let mut after_filler = false;
         let mut prev_word_range: Option<(usize, usize)> = None;
 
-        if let Some(ac) = &self.matcher {
+        if let Some(ac) = &cached.pre.matcher {
             let mut pos = 0usize;
             while pos < text.len()
                 && let Some(mat) = ac.find(Input::new(text).span(pos..text.len()))
             {
                 let start = mat.start();
                 let end = mat.end();
-                let action = &self.actions[mat.pattern().as_usize()];
-                let is_filler = matches!(action, RuleAction::Filler);
-                if !is_word_boundary_ok(text, start, end, is_filler) {
+                let action = &cached.pre.actions[mat.pattern().as_usize()];
+                let (boundary_ok, resume_pos) = match action {
+                    RuleAction::Replacement {
+                        allow_suffix: true, ..
+                    } => match match_loanword_boundary(text, start, end, cached.suffixes) {
+                        Some(next_pos) => (true, next_pos),
+                        None => (false, end),
+                    },
+                    RuleAction::Filler => (is_word_boundary_ok(text, start, end, true), end),
+                    RuleAction::Replacement {
+                        allow_suffix: false,
+                        ..
+                    }
+                    | RuleAction::Command(_) => (is_word_boundary_ok(text, start, end, false), end),
+                };
+                if !boundary_ok {
                     // Advance by one scalar so a rejected partial-word match never masks a valid inner one.
                     let next_pos = start + text[start..].chars().next().map_or(1, char::len_utf8);
                     push_unmatched(
-                        &mut self.scratch,
+                        &mut scratch,
                         &text[pos..next_pos],
                         remove_stutters,
                         &mut cap_next,
@@ -269,7 +512,7 @@ impl PostProcessor {
 
                 if start > pos {
                     push_unmatched(
-                        &mut self.scratch,
+                        &mut scratch,
                         &text[pos..start],
                         remove_stutters,
                         &mut cap_next,
@@ -286,7 +529,7 @@ impl PostProcessor {
                                 opts.language_code.as_deref(),
                             ) =>
                     {
-                        if self.scratch.is_empty()
+                        if scratch.is_empty()
                             && !preserve_exact_casing
                             && text[start..end]
                                 .chars()
@@ -300,7 +543,7 @@ impl PostProcessor {
                     }
                     RuleAction::Filler => {
                         push_unmatched(
-                            &mut self.scratch,
+                            &mut scratch,
                             &text[start..end],
                             false,
                             &mut cap_next,
@@ -309,40 +552,38 @@ impl PostProcessor {
                         );
                     }
                     RuleAction::Command(repl) => {
-                        while self.scratch.ends_with([' ', '\t', ',', ';', ':']) {
-                            self.scratch.pop();
+                        while scratch.ends_with([' ', '\t', ',', ';', ':']) {
+                            scratch.pop();
                         }
-                        self.scratch.push_str(repl);
+                        scratch.push_str(repl);
                         cap_next = false;
                         after_filler = false;
                         prev_word_range = None;
                         pos = skip_command_trailing(text, end);
                         continue;
                     }
-                    RuleAction::Replacement(repl) => {
+                    RuleAction::Replacement { text: repl, .. } => {
                         let source = &text[start..end];
                         let should_cap = !preserve_exact_casing
                             && ((cap_next && is_plain_lowercase(repl))
                                 || should_capitalize_replacement(source, repl));
                         cap_next = false;
                         after_filler = false;
-                        let repl_start = self.scratch.len();
+                        let repl_start = scratch.len();
                         if should_cap {
-                            push_capitalized(&mut self.scratch, repl);
+                            push_capitalized(&mut scratch, repl);
                         } else {
-                            self.scratch.push_str(repl);
+                            scratch.push_str(repl);
                         }
-                        if !opts.auto_punctuation {
-                            protected_ranges.push((repl_start, self.scratch.len()));
-                        }
+                        repl_ranges.push((repl_start, scratch.len()));
                         prev_word_range = None;
                     }
                 }
-                pos = end;
+                pos = resume_pos;
             }
             if pos < text.len() {
                 push_unmatched(
-                    &mut self.scratch,
+                    &mut scratch,
                     &text[pos..],
                     remove_stutters,
                     &mut cap_next,
@@ -352,7 +593,7 @@ impl PostProcessor {
             }
         } else {
             push_unmatched(
-                &mut self.scratch,
+                &mut scratch,
                 text,
                 remove_stutters,
                 &mut cap_next,
@@ -361,34 +602,57 @@ impl PostProcessor {
             );
         }
 
-        while self.scratch.ends_with(' ') {
-            self.scratch.pop();
+        while scratch.ends_with(' ') {
+            scratch.pop();
         }
-        if let Some((_, last_end)) = protected_ranges.last_mut() {
-            *last_end = (*last_end).min(self.scratch.len());
+        if let Some((_, last_end)) = repl_ranges.last_mut() {
+            *last_end = (*last_end).min(scratch.len());
         }
 
-        let cleaned = if !opts.auto_punctuation && !protected_ranges.is_empty() {
-            let tagged = build_tagged_chars(
-                &self.scratch,
-                &protected_ranges,
-                opts.romanize_output,
-                opts.language_code.as_deref(),
-            );
-            clean_quotes_and_auto_punct(&tagged, true)
-        } else {
-            let after_pass1 = if opts.romanize_output && has_romanizable_chars(&self.scratch) {
-                self.romanize_scratch = romanize_text(&self.scratch, opts.language_code.as_deref());
-                &self.romanize_scratch
+        // Romanize unprotected segments only, then run Pass 2 (post-romanization user rules)
+        // on non-replacement segments only so Pass 1 outputs can never chain or cycle.
+        let mut post_segments: Vec<(String, bool)> = Vec::new();
+        let mut cursor = 0usize;
+        let push_plain = |dst: &mut Vec<(String, bool)>, seg: &str| {
+            let owned = if opts.romanize_output && has_romanizable_chars(seg) {
+                romanize_text(seg, opts.language_code.as_deref())
             } else {
-                &self.scratch
+                seg.to_string()
             };
-            if !opts.auto_punctuation || after_pass1.contains(['’', '”', '\'', '"']) {
-                let tagged: Vec<(char, bool)> = after_pass1.chars().map(|ch| (ch, false)).collect();
-                clean_quotes_and_auto_punct(&tagged, !opts.auto_punctuation)
-            } else {
-                after_pass1.to_string()
+            apply_post_replacements(dst, &owned, &cached.post, preserve_exact_casing);
+        };
+        for &(start, end) in &repl_ranges {
+            if start > cursor {
+                push_plain(&mut post_segments, &scratch[cursor..start]);
             }
+            if end > start {
+                post_segments.push((scratch[start..end].to_string(), true));
+            }
+            cursor = end.max(cursor);
+        }
+        if cursor < scratch.len() {
+            push_plain(&mut post_segments, &scratch[cursor..]);
+        }
+
+        self.scratch = scratch;
+
+        let needs_quote_or_punct = !opts.auto_punctuation
+            || post_segments
+                .iter()
+                .any(|(s, _)| s.contains(['’', '”', '\'', '"']));
+        let cleaned = if needs_quote_or_punct {
+            let tagged: Vec<(char, bool)> = post_segments
+                .iter()
+                .flat_map(|(s, prot)| s.chars().map(move |ch| (ch, *prot)))
+                .collect();
+            clean_quotes_and_auto_punct(&tagged, !opts.auto_punctuation)
+        } else {
+            let total_len: usize = post_segments.iter().map(|(s, _)| s.len()).sum();
+            let mut out = String::with_capacity(total_len);
+            for (seg, _) in &post_segments {
+                out.push_str(seg);
+            }
+            out
         };
 
         if self.regex_set.is_empty() {
@@ -436,6 +700,7 @@ pub struct PostProcessOptions {
     pub remove_fillers: bool,
     pub romanize_output: bool,
     pub auto_punctuation: bool,
+    pub builtin_loanwords: bool,
     pub language_code: Option<String>,
     pub bundle_id: Option<String>,
 }
@@ -446,6 +711,7 @@ impl Default for PostProcessOptions {
             remove_fillers: false,
             romanize_output: false,
             auto_punctuation: true,
+            builtin_loanwords: false,
             language_code: None,
             bundle_id: None,
         }
@@ -513,6 +779,23 @@ fn should_keep_filler(token: &str, language_code: Option<&str>) -> bool {
         })
 }
 
+fn is_indic_word_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{093C}' | '\u{094D}' // Devanagari nukta, virama
+            | '\u{09BC}' | '\u{09CD}' // Bengali/Assamese nukta, virama
+            | '\u{0A3C}' | '\u{0A4D}' // Gurmukhi nukta, virama
+            | '\u{0ABC}' | '\u{0ACD}' // Gujarati nukta, virama
+            | '\u{0B3C}' | '\u{0B4D}' // Odia nukta, virama
+            | '\u{0BCD}' // Tamil virama (pulli)
+            | '\u{0C3C}' | '\u{0C4D}' // Telugu nukta, virama
+            | '\u{0CBC}' | '\u{0CCD}' // Kannada nukta, virama
+            | '\u{0D3B}' | '\u{0D3C}' | '\u{0D4D}' // Malayalam vertical/circular/standard virama
+            | '\u{0DCA}' // Sinhala al-lakuna (virama)
+            | '\u{200C}' | '\u{200D}' // ZWNJ, ZWJ
+    )
+}
+
 fn is_adjacent_word_char(ch: char, is_filler: bool) -> bool {
     if is_filler && matches!(ch, '-' | '\'') {
         return true;
@@ -520,7 +803,95 @@ fn is_adjacent_word_char(ch: char, is_filler: bool) -> bool {
     if ch.is_ascii() {
         ch.is_ascii_alphanumeric() || ch == '_'
     } else {
-        ch.is_alphanumeric()
+        ch.is_alphanumeric() || is_indic_word_mark(ch)
+    }
+}
+
+/// Check whether `text[start..end]` sits at a valid leading boundary and ends either at a
+/// normal word boundary or before an optional ZWNJ/ZWJ + allowed attached suffix ending at a
+/// word boundary. Returns the resume byte offset (`end + joiner_len` when skipping a joiner).
+fn match_loanword_boundary(
+    text: &str,
+    start: usize,
+    end: usize,
+    suffixes: &[&str],
+) -> Option<usize> {
+    if text[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| is_adjacent_word_char(ch, false))
+    {
+        return None;
+    }
+    let after = &text[end..];
+    if !after
+        .chars()
+        .next()
+        .is_some_and(|ch| is_adjacent_word_char(ch, false))
+    {
+        return Some(end);
+    }
+    let skip = after
+        .chars()
+        .next()
+        .filter(|&ch| matches!(ch, '\u{200C}' | '\u{200D}'))
+        .map_or(0, char::len_utf8);
+    let rest = &after[skip..];
+    for suffix in suffixes {
+        if let Some(tail) = rest.strip_prefix(suffix)
+            && !tail
+                .chars()
+                .next()
+                .is_some_and(|ch| is_adjacent_word_char(ch, false))
+        {
+            return Some(end + skip);
+        }
+    }
+    None
+}
+
+fn apply_post_replacements(
+    dst: &mut Vec<(String, bool)>,
+    seg: &str,
+    post: &CompiledMatcher,
+    preserve_exact_casing: bool,
+) {
+    let Some(ac) = &post.matcher else {
+        if !seg.is_empty() {
+            dst.push((seg.to_string(), false));
+        }
+        return;
+    };
+    let mut pos = 0usize;
+    let mut plain_start = 0usize;
+    while pos < seg.len()
+        && let Some(mat) = ac.find(Input::new(seg).span(pos..seg.len()))
+    {
+        let start = mat.start();
+        let end = mat.end();
+        if !is_word_boundary_ok(seg, start, end, false) {
+            pos = start + seg[start..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        if start > plain_start {
+            dst.push((seg[plain_start..start].to_string(), false));
+        }
+        if let RuleAction::Replacement { text: repl, .. } = &post.actions[mat.pattern().as_usize()]
+        {
+            let source = &seg[start..end];
+            let mut out = String::with_capacity(repl.len());
+            if !preserve_exact_casing && should_capitalize_replacement(source, repl) {
+                push_capitalized(&mut out, repl);
+            } else {
+                out.push_str(repl);
+            }
+            dst.push((out, true));
+        }
+        pos = end;
+        plain_start = end;
+    }
+    if plain_start < seg.len() {
+        dst.push((seg[plain_start..].to_string(), false));
     }
 }
 
@@ -687,40 +1058,6 @@ fn is_opening_straight_quote(chars: &[(char, bool)], i: usize) -> bool {
         c.is_alphanumeric() || matches!(c, '(' | '[' | '{' | '\'' | '"' | '‘' | '“')
     });
     prev_allows_open && next_is_body
-}
-
-fn build_tagged_chars(
-    text: &str,
-    protected_ranges: &[(usize, usize)],
-    romanize: bool,
-    lang_code: Option<&str>,
-) -> Vec<(char, bool)> {
-    let mut out = Vec::with_capacity(text.len());
-    let mut cursor = 0usize;
-    let push_seg = |dst: &mut Vec<(char, bool)>, seg: &str, protected: bool| {
-        if romanize && has_romanizable_chars(seg) {
-            dst.extend(
-                romanize_text(seg, lang_code)
-                    .chars()
-                    .map(|c| (c, protected)),
-            );
-        } else {
-            dst.extend(seg.chars().map(|c| (c, protected)));
-        }
-    };
-    for &(start, end) in protected_ranges {
-        if start > cursor {
-            push_seg(&mut out, &text[cursor..start], false);
-        }
-        if end > start {
-            push_seg(&mut out, &text[start..end], true);
-        }
-        cursor = end.max(cursor);
-    }
-    if cursor < text.len() {
-        push_seg(&mut out, &text[cursor..], false);
-    }
-    out
 }
 
 fn should_keep_auto_punct(chars: &[(char, bool)], i: usize) -> bool {
@@ -1315,6 +1652,7 @@ mod tests {
             remove_fillers: true,
             romanize_output: true,
             auto_punctuation: true,
+            builtin_loanwords: false,
             language_code: Some("te".into()),
             bundle_id: None,
         };
@@ -1336,6 +1674,7 @@ mod tests {
             remove_fillers: true,
             romanize_output: true,
             auto_punctuation: true,
+            builtin_loanwords: false,
             language_code: Some("te".into()),
             bundle_id: None,
         };
@@ -1414,6 +1753,7 @@ mod tests {
             remove_fillers: true,
             romanize_output: true,
             auto_punctuation: false,
+            builtin_loanwords: false,
             language_code: Some("te".into()),
             bundle_id: Some("com.apple.mail".into()),
         };
@@ -1468,6 +1808,230 @@ mod tests {
         fs::write(&path, "[replacements]\n\"foo\" = \"bar\"\n").unwrap();
         ensure_dictionary_file_at(&path);
         assert!(fs::read_to_string(&path).unwrap().contains("foo"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builtin_telugu_loanwords_handle_modes_suffixes_and_native_words() {
+        let mut proc = PostProcessor::default();
+        let native_on = PostProcessOptions {
+            romanize_output: false,
+            builtin_loanwords: true,
+            language_code: Some("te".into()),
+            ..Default::default()
+        };
+        let rom_on = PostProcessOptions {
+            romanize_output: true,
+            ..native_on.clone()
+        };
+        let native_off = PostProcessOptions {
+            builtin_loanwords: false,
+            ..native_on.clone()
+        };
+        let rom_off = PostProcessOptions {
+            builtin_loanwords: false,
+            ..rom_on.clone()
+        };
+
+        // Bare and suffixed (with and without ZWNJ) in both romanization modes.
+        assert_eq!(proc.process("డిస్కషన్", &native_on), "discussion");
+        assert_eq!(proc.process("డిస్కషన్", &rom_on), "discussion");
+        assert_eq!(proc.process("డిస్కషన్లో", &native_on), "discussionలో");
+        assert_eq!(proc.process("డిస్కషన్లో", &rom_on), "discussionlo");
+        assert_eq!(proc.process("డిస్కషన్\u{200C}లో", &native_on), "discussionలో");
+        assert_eq!(proc.process("డిస్కషన్\u{200C}లో", &rom_on), "discussionlo");
+        assert_eq!(proc.process("డిస్కషన్\u{200C}కి", &rom_on), "discussionki");
+        assert_eq!(proc.process("డిస్కషన్\u{200C}గా", &rom_on), "discussiongaa");
+        assert_eq!(proc.process("డిస్కషన్లు", &rom_on), "discussionlu");
+        assert_eq!(proc.process("డిస్కషన్లోనే", &rom_on), "discussionlone");
+
+        // Unlisted stacked suffix is not falsely split (beta limit).
+        assert_eq!(proc.process("డిస్కషన్లలో", &native_on), "డిస్కషన్లలో");
+
+        // Default off leaves words untouched.
+        assert_eq!(proc.process("డిస్కషన్", &native_off), "డిస్కషన్");
+        assert_eq!(proc.process("డిస్కషన్", &rom_off), "diskashan");
+
+        // Native Telugu words are never rewritten.
+        for word in ["బాంబులకి", "కత్తులకి", "మంచిగా", "చేసుకోవచ్చు", "అందుకే", "రాముడు"]
+        {
+            assert_eq!(proc.process(word, &native_on), word);
+        }
+    }
+
+    #[test]
+    fn user_overrides_disable_and_case_only_rules_behave_accurately() {
+        // Disabling a built-in stem with exact equality must match builtin_loanwords=false
+        // identically in both romanization modes (never leaving a half-romanized stem).
+        let mut disabled = PostProcessor::from_toml(
+            r#"
+            [lang.te.replacements]
+            "డిస్కషన్" = "డిస్కషన్"
+            "#,
+        )
+        .unwrap();
+        let mut base = PostProcessor::default();
+        for romanize in [false, true] {
+            let with_override = PostProcessOptions {
+                romanize_output: romanize,
+                builtin_loanwords: true,
+                language_code: Some("te".into()),
+                ..Default::default()
+            };
+            let with_off = PostProcessOptions {
+                builtin_loanwords: false,
+                ..with_override.clone()
+            };
+            for input in ["డిస్కషన్", "డిస్కషన్లో", "డిస్కషన్\u{200C}లో"]
+            {
+                assert_eq!(
+                    disabled.process(input, &with_override),
+                    base.process(input, &with_off),
+                    "romanize={romanize} input={input:?}"
+                );
+            }
+        }
+
+        // Custom override inherits built-in suffix matching.
+        let mut custom = PostProcessor::from_toml(
+            r#"
+            [lang.te.replacements]
+            "డిస్కషన్" = "chat"
+            "#,
+        )
+        .unwrap();
+        let te_native = PostProcessOptions {
+            romanize_output: false,
+            builtin_loanwords: true,
+            language_code: Some("te".into()),
+            ..Default::default()
+        };
+        let te_rom = PostProcessOptions {
+            romanize_output: true,
+            ..te_native.clone()
+        };
+        assert_eq!(custom.process("డిస్కషన్లో", &te_native), "chatలో");
+        assert_eq!(custom.process("డిస్కషన్\u{200C}లో", &te_rom), "chatlo");
+
+        // Case-only rule ("github" = "GitHub") must still rewrite.
+        let mut casing = PostProcessor::from_toml(
+            r#"
+            [replacements]
+            "github" = "GitHub"
+            "#,
+        )
+        .unwrap();
+        let en = PostProcessOptions {
+            language_code: Some("en".into()),
+            ..Default::default()
+        };
+        assert_eq!(casing.process("push to github", &en), "push to GitHub");
+    }
+
+    #[test]
+    fn post_romanization_rules_lang_scoping_and_no_chaining() {
+        let mut proc = PostProcessor::from_toml(
+            r#"
+            [replacements]
+            "diskashan" = "discussion"
+            "foo" = "foo bar"
+
+            [lang.te.replacements]
+            "teonly" = "TeluguOnly"
+            "#,
+        )
+        .unwrap();
+        let te = PostProcessOptions {
+            romanize_output: true,
+            builtin_loanwords: false,
+            language_code: Some("te".into()),
+            ..Default::default()
+        };
+        let te_in = PostProcessOptions {
+            language_code: Some("te-IN".into()),
+            ..te.clone()
+        };
+        let en = PostProcessOptions {
+            language_code: Some("en".into()),
+            ..te.clone()
+        };
+
+        // Global replacement matches romanized Telugu without [[regex]].
+        assert_eq!(proc.process("డిస్కషన్", &te), "discussion");
+        // No chaining / double-replacement across Pass 1 and Pass 2.
+        assert_eq!(proc.process("foo", &en), "foo bar");
+        // Language-scoped rule fires only for matching language / primary subtag.
+        assert_eq!(proc.process("teonly", &te), "TeluguOnly");
+        assert_eq!(proc.process("teonly", &te_in), "TeluguOnly");
+        assert_eq!(proc.process("teonly", &en), "teonly");
+    }
+
+    #[test]
+    fn indic_word_marks_prevent_splitting_conjuncts_nukta_and_joiners() {
+        let mut proc = PostProcessor::from_toml(
+            r#"
+            [replacements]
+            "రామ" = "RAMA"
+            "क" = "K"
+            "#,
+        )
+        .unwrap();
+        let opts = PostProcessOptions {
+            language_code: Some("te".into()),
+            ..Default::default()
+        };
+
+        // Virama, ZWNJ, and ZWJ continue the word and block partial-stem matches.
+        assert_eq!(proc.process("రామ\u{0C4D}", &opts), "రామ\u{0C4D}");
+        assert_eq!(proc.process("రామ\u{200C}x", &opts), "రామ\u{200C}x");
+        assert_eq!(proc.process("రామ\u{200D}x", &opts), "రామ\u{200D}x");
+        // Nukta continues the word in Devanagari.
+        assert_eq!(proc.process("क\u{093C}", &opts), "क\u{093C}");
+        // Indic punctuation (danda) remains a word boundary.
+        assert_eq!(proc.process("రామ।", &opts), "RAMA।");
+        assert_eq!(proc.process("రామ॥", &opts), "RAMA॥");
+    }
+
+    #[test]
+    fn load_with_status_and_reload_if_changed_handle_errors_safely() {
+        let tmp = std::env::temp_dir().join(format!("hush-reload-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("dictionary.toml");
+        let base_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write_with_time = |content: &str, secs: u64| {
+            fs::write(&path, content).unwrap();
+            let f = fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(base_time + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+
+        // Broken file at launch surfaces an error and records mtime (no repeated error spam).
+        write_with_time("[replacements\nbroken", 1);
+        let (mut proc, init_err) = PostProcessor::load_with_status(&path);
+        assert!(init_err.is_some());
+        assert_eq!(proc.reload_if_changed(), Ok(false));
+
+        // Fixing the file reloads cleanly.
+        write_with_time("[replacements]\n\"abc\" = \"XYZ\"\n", 2);
+        assert_eq!(proc.reload_if_changed(), Ok(true));
+        let en = PostProcessOptions {
+            language_code: Some("en".into()),
+            ..Default::default()
+        };
+        assert_eq!(proc.process("abc", &en), "XYZ");
+
+        // Subsequent invalid edit returns Err while keeping previous valid rules active.
+        write_with_time("[replacements\nstill broken", 3);
+        assert!(proc.reload_if_changed().is_err());
+        assert_eq!(proc.process("abc", &en), "XYZ");
+        assert_eq!(proc.reload_if_changed(), Ok(false));
+
+        // Fixing again clears and reloads new rules.
+        write_with_time("[replacements]\n\"abc\" = \"DONE\"\n", 4);
+        assert_eq!(proc.reload_if_changed(), Ok(true));
+        assert_eq!(proc.process("abc", &en), "DONE");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

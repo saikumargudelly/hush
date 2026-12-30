@@ -1022,6 +1022,9 @@ pub struct AppConfig {
     pub romanize_output: bool,
     #[serde(default = "default_true")]
     pub auto_punctuation: bool,
+    /// Opt-in native-script English loanword normalization (`src/loanwords.rs`, default `false`).
+    #[serde(default)]
+    pub builtin_loanwords: bool,
     /// Character threshold for transient `NSPasteboard` + `Cmd+V` fallback (`0` disables).
     #[serde(default = "default_paste_fallback_chars")]
     pub paste_fallback_chars: usize,
@@ -1036,6 +1039,7 @@ impl Default for AppConfig {
             remove_fillers: true,
             romanize_output: true,
             auto_punctuation: true,
+            builtin_loanwords: false,
             paste_fallback_chars: DEFAULT_PASTE_FALLBACK_CHARS,
         }
     }
@@ -1582,6 +1586,7 @@ mod tests {
             remove_fillers: false,
             romanize_output: false,
             auto_punctuation: false,
+            builtin_loanwords: false,
             paste_fallback_chars: 90,
         };
         save_config_to(&cfg_file, &cfg).unwrap();

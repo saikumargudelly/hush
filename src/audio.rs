@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Sample, SampleFormat, Stream, StreamConfig};
@@ -20,6 +20,7 @@ pub type PcmConsumer = ringbuf::HeapCons<i16>;
 pub struct AudioCapture {
     stream: Option<Stream>,
     rms_bits: Arc<AtomicU32>,
+    dropped_samples: Arc<AtomicUsize>,
     input_sample_rate: u32,
     input_channels: usize,
 }
@@ -37,6 +38,7 @@ impl AudioCapture {
         let rb = HeapRb::<i16>::new(RING_BUFFER_CAPACITY);
         let (prod, cons) = rb.split();
         let rms_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let dropped_samples = Arc::new(AtomicUsize::new(0));
 
         // Prefer native 16 kHz mono i16 directly from CoreAudio.
         let desired = StreamConfig {
@@ -51,6 +53,7 @@ impl AudioCapture {
             SampleFormat::I16,
             prod,
             Arc::clone(&rms_bits),
+            Arc::clone(&dropped_samples),
         ) {
             Ok(s) => (s, TARGET_SAMPLE_RATE, 1usize),
             Err(_) => {
@@ -65,12 +68,20 @@ impl AudioCapture {
                 let ch = supported.channels() as usize;
                 let format = supported.sample_format();
                 let cfg: StreamConfig = supported.into();
-                let s = build_mono_i16_stream(&device, cfg, format, prod, Arc::clone(&rms_bits))?;
+                let s = build_mono_i16_stream(
+                    &device,
+                    cfg,
+                    format,
+                    prod,
+                    Arc::clone(&rms_bits),
+                    Arc::clone(&dropped_samples),
+                )?;
                 s.play().map_err(|e| format!("start mic stream: {e}"))?;
                 return Ok((
                     Self {
                         stream: Some(s),
                         rms_bits,
+                        dropped_samples,
                         input_sample_rate: sr,
                         input_channels: ch,
                     },
@@ -87,6 +98,7 @@ impl AudioCapture {
             Self {
                 stream: Some(stream),
                 rms_bits,
+                dropped_samples,
                 input_sample_rate,
                 input_channels,
             },
@@ -101,6 +113,10 @@ impl AudioCapture {
 
     pub fn rms_handle(&self) -> Arc<AtomicU32> {
         Arc::clone(&self.rms_bits)
+    }
+
+    pub fn dropped_samples(&self) -> usize {
+        self.dropped_samples.load(Ordering::Relaxed)
     }
 
     pub fn input_sample_rate(&self) -> u32 {
@@ -148,14 +164,21 @@ impl ResamplerState {
     /// Convert an interleaved buffer of samples into 16 kHz mono `i16`, push into `prod`,
     /// and return the chunk RMS in `[0.0, 1.0]`.
     #[inline]
-    fn process_and_push(&mut self, frames_data: &[f32], prod: &mut PcmProducer) -> f32 {
+    fn process_and_push(
+        &mut self,
+        frames_data: &[f32],
+        prod: &mut PcmProducer,
+        dropped: &AtomicUsize,
+    ) -> f32 {
         if self.src_rate == TARGET_SAMPLE_RATE && self.channels == 1 {
             let mut sum_sq = 0.0f32;
             for &s in frames_data {
                 let clamped = s.clamp(-1.0, 1.0);
                 sum_sq += clamped * clamped;
                 let pcm = (clamped * 32_767.0) as i16;
-                let _ = prod.try_push(pcm);
+                if prod.try_push(pcm).is_err() {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                }
             }
             return if frames_data.is_empty() {
                 0.0
@@ -188,7 +211,9 @@ impl ResamplerState {
                 let sample = (self.prev + (mono - self.prev) * t).clamp(-1.0, 1.0);
                 sum_sq += sample * sample;
                 out_count += 1;
-                let _ = prod.try_push((sample * 32_767.0) as i16);
+                if prod.try_push((sample * 32_767.0) as i16).is_err() {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                }
                 self.phase += step;
             }
             self.phase -= 1.0;
@@ -209,6 +234,7 @@ fn build_mono_i16_stream(
     format: SampleFormat,
     mut prod: PcmProducer,
     rms_bits: Arc<AtomicU32>,
+    dropped_samples: Arc<AtomicUsize>,
 ) -> Result<Stream, String> {
     let src_rate = config.sample_rate;
     let channels = config.channels as usize;
@@ -227,7 +253,9 @@ fn build_mono_i16_stream(
                             for &s in data {
                                 let norm = s as f32 / 32_768.0;
                                 sum_sq += norm * norm;
-                                let _ = prod.try_push(s);
+                                if prod.try_push(s).is_err() {
+                                    dropped_samples.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                             if !data.is_empty() {
                                 let rms = (sum_sq / data.len() as f32).sqrt();
@@ -252,7 +280,11 @@ fn build_mono_i16_stream(
                                 for (dst, &src) in scratch.iter_mut().zip(chunk.iter()) {
                                     *dst = src as f32 / 32_768.0;
                                 }
-                                last_rms = rs.process_and_push(&scratch[..chunk.len()], &mut prod);
+                                last_rms = rs.process_and_push(
+                                    &scratch[..chunk.len()],
+                                    &mut prod,
+                                    &dropped_samples,
+                                );
                             }
                             if !data.is_empty() {
                                 rms_bits.store(last_rms.to_bits(), Ordering::Relaxed);
@@ -270,7 +302,7 @@ fn build_mono_i16_stream(
                 .build_input_stream(
                     config,
                     move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                        let rms = rs.process_and_push(data, &mut prod);
+                        let rms = rs.process_and_push(data, &mut prod, &dropped_samples);
                         if !data.is_empty() {
                             rms_bits.store(rms.to_bits(), Ordering::Relaxed);
                         }
@@ -294,7 +326,11 @@ fn build_mono_i16_stream(
                             for (dst, &src) in scratch.iter_mut().zip(chunk.iter()) {
                                 *dst = f32::from_sample(src);
                             }
-                            last_rms = rs.process_and_push(&scratch[..chunk.len()], &mut prod);
+                            last_rms = rs.process_and_push(
+                                &scratch[..chunk.len()],
+                                &mut prod,
+                                &dropped_samples,
+                            );
                         }
                         if !data.is_empty() {
                             rms_bits.store(last_rms.to_bits(), Ordering::Relaxed);
@@ -322,7 +358,9 @@ mod tests {
 
         // 480 stereo frames (960 samples) = 10 ms at 48 kHz => ~160 samples at 16 kHz.
         let input: Vec<f32> = std::iter::repeat_n(0.5f32, 480 * 2).collect();
-        let rms = rs.process_and_push(&input, &mut prod);
+        let dropped = AtomicUsize::new(0);
+        let rms = rs.process_and_push(&input, &mut prod, &dropped);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
 
         let mut out = Vec::new();
         while let Some(s) = cons.try_pop() {

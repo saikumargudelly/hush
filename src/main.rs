@@ -4,6 +4,7 @@ pub mod diag;
 pub mod hotkey;
 pub mod hud;
 pub mod inject;
+pub mod loanwords;
 pub mod models_manifest;
 pub mod postprocess;
 pub mod romanize;

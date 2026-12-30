@@ -214,7 +214,9 @@ pub struct HotkeyListener {
 }
 
 impl HotkeyListener {
-    pub fn start(on_action: impl Fn(HotkeyAction) + Send + Sync + 'static) -> Result<Self, String> {
+    pub fn start(
+        on_action: impl Fn(HotkeyAction, Instant) + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         if !is_accessibility_trusted() {
             return Err(
                 "Accessibility permission is required to listen for the global Right Option hotkey."
@@ -243,12 +245,13 @@ impl HotkeyListener {
             .spawn(move || {
                 while !stop_watch.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(40));
+                    let now = Instant::now();
                     let action = state_watch
                         .lock()
                         .ok()
-                        .and_then(|mut sm| sm.poll_timeout(Instant::now()));
+                        .and_then(|mut sm| sm.poll_timeout(now));
                     if let Some(a) = action {
-                        action_watch(a);
+                        action_watch(a, now);
                     }
                 }
             })
@@ -307,7 +310,7 @@ impl HotkeyListener {
                                             }
                                         });
                                         if let Some(a) = action {
-                                            action_thread(a);
+                                            action_thread(a, now);
                                         }
                                     }
                                 }
@@ -322,7 +325,7 @@ impl HotkeyListener {
                                             .ok()
                                             .and_then(|mut sm| sm.on_escape(now));
                                         if let Some(a) = action {
-                                            action_thread(a);
+                                            action_thread(a, now);
                                             return CallbackResult::Drop;
                                         }
                                     }
@@ -335,7 +338,7 @@ impl HotkeyListener {
                                         .ok()
                                         .and_then(|mut sm| sm.on_other_key_down(now));
                                     if let Some(a) = action {
-                                        action_thread(a);
+                                        action_thread(a, now);
                                     }
                                 }
                             }

@@ -1,10 +1,10 @@
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_foundation::base::{CFGetTypeID, CFRelease, CFTypeRef, TCFType};
 use core_foundation::string::CFString;
@@ -22,7 +22,13 @@ use crate::postprocess::is_chat_app;
 /// Marker UTI recognized by macOS clipboard managers to skip recording transient pasteboard writes.
 pub const TRANSIENT_PASTEBOARD_TYPE: &str = "org.nspasteboard.TransientType";
 /// Delay before restoring the user's previous clipboard contents after synthetic `Cmd+V`.
-pub const RESTORE_DELAY: Duration = Duration::from_millis(200);
+pub const RESTORE_DELAY: Duration = Duration::from_millis(750);
+/// macOS virtual keycode for physical Right Option (`kVK_RightOption`).
+const RIGHT_OPTION_KEYCODE: u16 = 61;
+/// Maximum wait for physical Right Option release before aborting synthetic `Cmd+V`.
+const MODIFIER_RELEASE_TIMEOUT: Duration = Duration::from_millis(200);
+/// Poll interval while waiting for physical Right Option release.
+const MODIFIER_RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Brief pause after `Cmd+V` so Electron/Chromium editors commit pasted text before `Return`.
 const PASTE_SETTLE_DELAY: Duration = Duration::from_millis(35);
 /// Adaptive per-character `CGEvent` delays `(<=12, 13..=28, >28 pending chars)`.
@@ -372,11 +378,355 @@ pub fn apply_text_diff(
     InjectOutcome::Typed
 }
 
-trait TypeBackend: Send + 'static {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasteError {
+    /// Physical Right Option (keycode 61) stayed held past `MODIFIER_RELEASE_TIMEOUT`.
+    ModifierHeld,
+    /// Frontmost application PID changed while waiting for modifier release.
+    FocusChanged,
+    /// Failed to synthesize `Cmd+V` events.
+    PostFailed,
+}
+
+trait PasteboardOps: Send + 'static {
+    type Snapshot: Send + 'static;
+
+    fn change_count(&self) -> isize;
+    fn snapshot(&self) -> Self::Snapshot;
+    fn write_transient_text(&mut self, text: &str) -> isize;
+    fn restore(&mut self, snapshot: &Self::Snapshot);
+}
+
+struct RealPasteboard;
+
+impl PasteboardOps for RealPasteboard {
+    type Snapshot = Vec<SavedPasteboardItem>;
+
+    fn change_count(&self) -> isize {
+        autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount())
+    }
+
+    fn snapshot(&self) -> Self::Snapshot {
+        autoreleasepool(|_| snapshot_pasteboard(&NSPasteboard::generalPasteboard()))
+    }
+
+    fn write_transient_text(&mut self, text: &str) -> isize {
+        autoreleasepool(|_| write_transient_text(&NSPasteboard::generalPasteboard(), text))
+    }
+
+    fn restore(&mut self, snapshot: &Self::Snapshot) {
+        autoreleasepool(|_| restore_pasteboard(&NSPasteboard::generalPasteboard(), snapshot));
+    }
+}
+
+struct PendingRestore<S> {
+    snapshot: S,
+    expected_change_count: isize,
+    deadline: Option<Instant>,
+}
+
+struct RestoreInner<P: PasteboardOps> {
+    pb: P,
+    pending: Option<PendingRestore<P::Snapshot>>,
+    timer_started: bool,
+    shutdown: bool,
+}
+
+enum TimerStep {
+    Idle,
+    Wait(Duration),
+    Restored,
+    Skipped,
+    Shutdown,
+}
+
+fn step_restore<P: PasteboardOps>(inner: &mut RestoreInner<P>, now: Instant) -> TimerStep {
+    if inner.shutdown {
+        return TimerStep::Shutdown;
+    }
+    let Some(pending) = &inner.pending else {
+        return TimerStep::Idle;
+    };
+    let Some(deadline) = pending.deadline else {
+        return TimerStep::Idle;
+    };
+    if now < deadline {
+        return TimerStep::Wait(deadline - now);
+    }
+    let pending = inner.pending.take().expect("checked above");
+    if inner.pb.change_count() == pending.expected_change_count {
+        inner.pb.restore(&pending.snapshot);
+        TimerStep::Restored
+    } else {
+        TimerStep::Skipped
+    }
+}
+
+fn restore_timer_loop<P: PasteboardOps>(shared: Arc<(Mutex<RestoreInner<P>>, Condvar)>) {
+    let (lock, cvar) = &*shared;
+    let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        match step_restore(&mut inner, Instant::now()) {
+            TimerStep::Shutdown => break,
+            TimerStep::Idle => {
+                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+            TimerStep::Wait(dur) => {
+                let (guard, _) = cvar
+                    .wait_timeout(inner, dur)
+                    .unwrap_or_else(|e| e.into_inner());
+                inner = guard;
+            }
+            TimerStep::Restored | TimerStep::Skipped => continue,
+        }
+    }
+}
+
+struct PasteRestoreSlot<P: PasteboardOps> {
+    shared: Arc<(Mutex<RestoreInner<P>>, Condvar)>,
+    timer_thread: Mutex<Option<JoinHandle<()>>>,
+    restore_delay: Duration,
+}
+
+impl<P: PasteboardOps> PasteRestoreSlot<P> {
+    fn new(pb: P, restore_delay: Duration) -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(RestoreInner {
+                    pb,
+                    pending: None,
+                    timer_started: false,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            timer_thread: Mutex::new(None),
+            restore_delay,
+        }
+    }
+
+    fn begin_paste(&self, text: &str) -> isize {
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current_count = inner.pb.change_count();
+        let keep_existing = inner
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.expected_change_count == current_count);
+
+        let written_count = if keep_existing {
+            let count = inner.pb.write_transient_text(text);
+            if let Some(pending) = inner.pending.as_mut() {
+                pending.expected_change_count = count;
+                pending.deadline = None;
+            }
+            count
+        } else {
+            let snapshot = inner.pb.snapshot();
+            let count = inner.pb.write_transient_text(text);
+            inner.pending = Some(PendingRestore {
+                snapshot,
+                expected_change_count: count,
+                deadline: None,
+            });
+            count
+        };
+        cvar.notify_all();
+        written_count
+    }
+
+    fn cancel_pending(&self, written_count: isize) {
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.expected_change_count == written_count)
+        {
+            inner.pending = None;
+            cvar.notify_all();
+        }
+    }
+
+    fn arm_restore(&self, written_count: isize) {
+        self.arm_restore_at(written_count, Instant::now() + self.restore_delay, true);
+    }
+
+    fn arm_restore_at(&self, written_count: isize, deadline: Instant, spawn_timer: bool) {
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pending) = inner.pending.as_mut() else {
+            return;
+        };
+        if pending.expected_change_count != written_count {
+            return;
+        }
+        pending.deadline = Some(deadline);
+        let should_spawn = spawn_timer && !inner.timer_started;
+        if should_spawn {
+            inner.timer_started = true;
+        }
+        cvar.notify_all();
+        drop(inner);
+
+        if should_spawn {
+            let shared = Arc::clone(&self.shared);
+            let handle = thread::Builder::new()
+                .name("hush-pb-restore".into())
+                .spawn(move || restore_timer_loop(shared))
+                .ok();
+            let mut slot = self.timer_thread.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = handle;
+        }
+    }
+
+    #[cfg(test)]
+    fn fire_if_due(&self, now: Instant) -> TimerStep {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        step_restore(&mut inner, now)
+    }
+
+    #[cfg(test)]
+    fn has_pending(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .is_some()
+    }
+}
+
+impl<P: PasteboardOps> Drop for PasteRestoreSlot<P> {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self
+            .timer_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+static PASTE_RESTORE: OnceLock<PasteRestoreSlot<RealPasteboard>> = OnceLock::new();
+
+fn global_paste_restore() -> &'static PasteRestoreSlot<RealPasteboard> {
+    PASTE_RESTORE.get_or_init(|| PasteRestoreSlot::new(RealPasteboard, RESTORE_DELAY))
+}
+
+fn is_right_option_key_down() -> bool {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        CGEventSourceKeyState(CGEventSourceStateID::HIDSystemState, RIGHT_OPTION_KEYCODE)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+fn wait_for_right_option_release(
+    mut is_down: impl FnMut() -> bool,
+    sleep: impl Fn(Duration),
+    timeout: Duration,
+    poll: Duration,
+) -> bool {
+    if !is_down() {
+        return true;
+    }
+    let mut waited = Duration::ZERO;
+    while waited < timeout {
+        let step = poll.min(timeout - waited);
+        sleep(step);
+        waited += step;
+        if !is_down() {
+            return true;
+        }
+    }
+    false
+}
+
+struct PasteHooks<K, P, V, C, S> {
+    is_right_option_down: K,
+    frontmost_pid: P,
+    post_cmd_v: V,
+    copy_fallback: C,
+    sleep: S,
+}
+
+fn execute_paste_sequence<PB, K, P, V, C, S>(
+    restore_slot: &PasteRestoreSlot<PB>,
+    text: &str,
+    paste_keycode: u16,
+    expected_pid: Option<i32>,
+    hooks: PasteHooks<K, P, V, C, S>,
+    arm_timer: bool,
+) -> Result<(), PasteError>
+where
+    PB: PasteboardOps,
+    K: FnMut() -> bool,
+    P: Fn() -> Option<i32>,
+    V: FnOnce(u16) -> Result<(), ()>,
+    C: FnOnce(&str),
+    S: Fn(Duration),
+{
+    let written_count = restore_slot.begin_paste(text);
+
+    if !wait_for_right_option_release(
+        hooks.is_right_option_down,
+        &hooks.sleep,
+        MODIFIER_RELEASE_TIMEOUT,
+        MODIFIER_RELEASE_POLL_INTERVAL,
+    ) {
+        restore_slot.cancel_pending(written_count);
+        eprintln!(
+            "[hush-inject] Right Option still held after {}ms; transcript left on clipboard",
+            MODIFIER_RELEASE_TIMEOUT.as_millis()
+        );
+        return Err(PasteError::ModifierHeld);
+    }
+
+    if !pid_matches_fn(&hooks.frontmost_pid, expected_pid) {
+        restore_slot.cancel_pending(written_count);
+        return Err(PasteError::FocusChanged);
+    }
+
+    if (hooks.post_cmd_v)(paste_keycode).is_err() {
+        restore_slot.cancel_pending(written_count);
+        (hooks.copy_fallback)(text);
+        return Err(PasteError::PostFailed);
+    }
+
+    if arm_timer {
+        restore_slot.arm_restore(written_count);
+    } else {
+        restore_slot.arm_restore_at(
+            written_count,
+            Instant::now() + restore_slot.restore_delay,
+            false,
+        );
+    }
+    Ok(())
+}
+
+trait TypeBackend: 'static {
     fn frontmost_pid(&self) -> Option<i32>;
     fn post_backspace(&mut self) -> Result<(), ()>;
     fn post_char(&mut self, ch: char) -> Result<(), ()>;
-    fn post_paste(&mut self, text: &str, paste_keycode: u16) -> Result<(), ()>;
+    fn post_paste(
+        &mut self,
+        text: &str,
+        paste_keycode: u16,
+        expected_pid: Option<i32>,
+    ) -> Result<(), PasteError>;
     fn post_newline(&mut self, shift: bool) -> Result<(), ()>;
     fn post_return(&mut self) -> Result<(), ()>;
     fn copy_to_clipboard(&mut self, text: &str);
@@ -386,9 +736,28 @@ trait TypeBackend: Send + 'static {
 
 struct RealTypeBackend<F> {
     on_focus_lost: F,
+    event_source: Option<CGEventSource>,
 }
 
-impl<F: Fn(u64, bool) + Send + 'static> TypeBackend for RealTypeBackend<F> {
+impl<F: Fn(u64, bool) + 'static> RealTypeBackend<F> {
+    fn new(on_focus_lost: F) -> Self {
+        Self {
+            on_focus_lost,
+            event_source: None,
+        }
+    }
+
+    fn event_source(&mut self) -> Result<CGEventSource, ()> {
+        if let Some(source) = &self.event_source {
+            return Ok(source.clone());
+        }
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)?;
+        self.event_source = Some(source.clone());
+        Ok(source)
+    }
+}
+
+impl<F: Fn(u64, bool) + 'static> TypeBackend for RealTypeBackend<F> {
     fn frontmost_pid(&self) -> Option<i32> {
         capture_frontmost_app().map(|a| a.pid)
     }
@@ -398,7 +767,7 @@ impl<F: Fn(u64, bool) + Send + 'static> TypeBackend for RealTypeBackend<F> {
     }
 
     fn post_char(&mut self, ch: char) -> Result<(), ()> {
-        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)?;
+        let source = self.event_source()?;
         let mut utf16_buf = [0u16; 2];
         let chunk = ch.encode_utf16(&mut utf16_buf);
         let down = CGEvent::new_keyboard_event(source.clone(), 0, true)?;
@@ -412,30 +781,26 @@ impl<F: Fn(u64, bool) + Send + 'static> TypeBackend for RealTypeBackend<F> {
         Ok(())
     }
 
-    fn post_paste(&mut self, text: &str, paste_keycode: u16) -> Result<(), ()> {
-        let (saved_items, change_count) = autoreleasepool(|_| {
-            let pb = NSPasteboard::generalPasteboard();
-            let saved = snapshot_pasteboard(&pb);
-            let count = write_transient_text(&pb, text);
-            (saved, count)
-        });
-        if post_cmd_v(paste_keycode).is_err() {
-            copy_to_clipboard(text);
-            return Err(());
-        }
-        thread::Builder::new()
-            .name("hush-pb-restore".into())
-            .spawn(move || {
-                thread::sleep(RESTORE_DELAY);
-                autoreleasepool(|_| {
-                    let pb = NSPasteboard::generalPasteboard();
-                    if pb.changeCount() == change_count {
-                        restore_pasteboard(&pb, &saved_items);
-                    }
-                });
-            })
-            .ok();
-        Ok(())
+    fn post_paste(
+        &mut self,
+        text: &str,
+        paste_keycode: u16,
+        expected_pid: Option<i32>,
+    ) -> Result<(), PasteError> {
+        execute_paste_sequence(
+            global_paste_restore(),
+            text,
+            paste_keycode,
+            expected_pid,
+            PasteHooks {
+                is_right_option_down: is_right_option_key_down,
+                frontmost_pid: || self.frontmost_pid(),
+                post_cmd_v,
+                copy_fallback: copy_to_clipboard,
+                sleep: |dur| self.sleep(dur),
+            },
+            true,
+        )
     }
 
     fn post_newline(&mut self, shift: bool) -> Result<(), ()> {
@@ -498,19 +863,27 @@ pub struct TypeWorker {
 
 impl TypeWorker {
     pub fn spawn(on_focus_lost: impl Fn(u64, bool) + Send + 'static) -> Self {
-        Self::spawn_with_backend_and_resolver(
-            RealTypeBackend { on_focus_lost },
+        Self::spawn_with_backend_factory(
+            move || RealTypeBackend::new(on_focus_lost),
             current_paste_keycode,
         )
     }
 
     #[cfg(test)]
-    fn spawn_with_backend(backend: impl TypeBackend) -> Self {
+    fn spawn_with_backend(backend: impl TypeBackend + Send) -> Self {
         Self::spawn_with_backend_and_resolver(backend, default_paste_keycode)
     }
 
+    #[cfg(test)]
     fn spawn_with_backend_and_resolver(
-        mut backend: impl TypeBackend,
+        backend: impl TypeBackend + Send,
+        paste_keycode_resolver: fn() -> u16,
+    ) -> Self {
+        Self::spawn_with_backend_factory(move || backend, paste_keycode_resolver)
+    }
+
+    fn spawn_with_backend_factory<B: TypeBackend>(
+        make_backend: impl FnOnce() -> B + Send + 'static,
         paste_keycode_resolver: fn() -> u16,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<TypeJob>();
@@ -521,6 +894,7 @@ impl TypeWorker {
         let join = thread::Builder::new()
             .name("hush-typer".into())
             .spawn(move || {
+                let mut backend = make_backend();
                 let mut aborted_session: Option<u64> = None;
                 let mut session_transcript: Option<(u64, String)> = None;
 
@@ -584,10 +958,32 @@ impl TypeWorker {
                                     sub_pending(&pending_bg, remaining);
                                     continue;
                                 }
-                                let pasted = backend.post_paste(&append, paste_keycode);
-                                sub_pending(&pending_bg, remaining);
-                                if pasted.is_ok() {
-                                    backend.sleep(PASTE_SETTLE_DELAY);
+                                match backend.post_paste(&append, paste_keycode, expected_pid) {
+                                    Ok(()) => {
+                                        sub_pending(&pending_bg, remaining);
+                                        backend.sleep(PASTE_SETTLE_DELAY);
+                                    }
+                                    Err(PasteError::FocusChanged) => {
+                                        abort_session(
+                                            &mut backend,
+                                            &mut aborted_session,
+                                            &mut session_transcript,
+                                            session_id,
+                                        );
+                                        sub_pending(&pending_bg, remaining);
+                                    }
+                                    Err(PasteError::ModifierHeld) => {
+                                        abort_modifier_timeout(
+                                            &mut backend,
+                                            &mut aborted_session,
+                                            &mut session_transcript,
+                                            session_id,
+                                        );
+                                        sub_pending(&pending_bg, remaining);
+                                    }
+                                    Err(PasteError::PostFailed) => {
+                                        sub_pending(&pending_bg, remaining);
+                                    }
                                 }
                                 continue;
                             }
@@ -743,6 +1139,10 @@ impl Drop for TypeWorker {
     }
 }
 
+fn pid_matches_fn(frontmost_pid: &impl Fn() -> Option<i32>, expected_pid: Option<i32>) -> bool {
+    expected_pid.is_none_or(|exp| frontmost_pid() == Some(exp))
+}
+
 fn pid_matches(backend: &impl TypeBackend, expected_pid: Option<i32>) -> bool {
     expected_pid.is_none_or(|exp| backend.frontmost_pid() == Some(exp))
 }
@@ -785,6 +1185,25 @@ fn abort_session(
         false
     };
     backend.on_focus_lost(session_id, copied);
+}
+
+fn abort_modifier_timeout(
+    backend: &mut impl TypeBackend,
+    aborted_session: &mut Option<u64>,
+    session_transcript: &mut Option<(u64, String)>,
+    session_id: u64,
+) {
+    if *aborted_session == Some(session_id) {
+        return;
+    }
+    *aborted_session = Some(session_id);
+    if let Some((sid, text)) = session_transcript.take()
+        && sid == session_id
+        && !text.is_empty()
+    {
+        backend.copy_to_clipboard(&text);
+    }
+    backend.on_focus_lost(session_id, true);
 }
 
 /// Adaptive typing delay keeps short phrases responsive while catching up on longer queues.
@@ -905,46 +1324,36 @@ fn post_return_key(shift: bool) -> bool {
 }
 
 /// Inject finalized `text` into the target app via transient pasteboard + `Cmd+V`,
-/// restoring the previous pasteboard after ~150 ms.
+/// restoring the previous pasteboard after `RESTORE_DELAY`.
 pub fn inject_text(text: &str, expected_app: Option<&ActiveApp>) -> InjectOutcome {
     if text.is_empty() {
         return InjectOutcome::Empty;
     }
 
-    if let Some(expected) = expected_app {
-        let current = capture_frontmost_app();
-        if current.map(|a| a.pid) != Some(expected.pid) {
-            copy_to_clipboard(text);
-            return InjectOutcome::CopiedFallback;
-        }
-    }
-
-    let (saved_items, change_count) = autoreleasepool(|_| {
-        let pb = NSPasteboard::generalPasteboard();
-        let saved = snapshot_pasteboard(&pb);
-        let count = write_transient_text(&pb, text);
-        (saved, count)
-    });
-
-    if post_cmd_v(current_paste_keycode()).is_err() {
+    let expected_pid = expected_app.map(|a| a.pid);
+    if !pid_matches_fn(&|| capture_frontmost_app().map(|a| a.pid), expected_pid) {
         copy_to_clipboard(text);
-        return InjectOutcome::CopiedError;
+        return InjectOutcome::CopiedFallback;
     }
 
-    thread::Builder::new()
-        .name("hush-pb-restore".into())
-        .spawn(move || {
-            thread::sleep(RESTORE_DELAY);
-            autoreleasepool(|_| {
-                let pb = NSPasteboard::generalPasteboard();
-                if pb.changeCount() == change_count {
-                    restore_pasteboard(&pb, &saved_items);
-                }
-            });
-        })
-        .ok();
-
-    InjectOutcome::Pasted
+    match execute_paste_sequence(
+        global_paste_restore(),
+        text,
+        current_paste_keycode(),
+        expected_pid,
+        PasteHooks {
+            is_right_option_down: is_right_option_key_down,
+            frontmost_pid: || capture_frontmost_app().map(|a| a.pid),
+            post_cmd_v,
+            copy_fallback: copy_to_clipboard,
+            sleep: thread::sleep,
+        },
+        true,
+    ) {
+        Ok(()) => InjectOutcome::Pasted,
+        Err(PasteError::ModifierHeld | PasteError::FocusChanged) => InjectOutcome::CopiedFallback,
+        Err(PasteError::PostFailed) => InjectOutcome::CopiedError,
+    }
 }
 
 fn snapshot_pasteboard(pb: &NSPasteboard) -> Vec<SavedPasteboardItem> {
@@ -1353,6 +1762,12 @@ unsafe extern "C" {
 }
 
 #[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventSourceKeyState(state_id: CGEventSourceStateID, key: u16) -> bool;
+}
+
+#[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFDataGetTypeID() -> usize;
@@ -1384,8 +1799,60 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicI32;
+
+    #[derive(Clone, Default)]
+    struct MockPasteboardState {
+        content: String,
+        change_count: isize,
+        restores: Vec<String>,
+    }
+
+    struct MockPasteboard {
+        state: Arc<Mutex<MockPasteboardState>>,
+    }
+
+    impl MockPasteboard {
+        fn new(initial: &str) -> (Self, Arc<Mutex<MockPasteboardState>>) {
+            let state = Arc::new(Mutex::new(MockPasteboardState {
+                content: initial.to_string(),
+                change_count: 1,
+                restores: Vec::new(),
+            }));
+            (
+                Self {
+                    state: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl PasteboardOps for MockPasteboard {
+        type Snapshot = String;
+
+        fn change_count(&self) -> isize {
+            self.state.lock().unwrap().change_count
+        }
+
+        fn snapshot(&self) -> Self::Snapshot {
+            self.state.lock().unwrap().content.clone()
+        }
+
+        fn write_transient_text(&mut self, text: &str) -> isize {
+            let mut st = self.state.lock().unwrap();
+            st.content = text.to_string();
+            st.change_count += 1;
+            st.change_count
+        }
+
+        fn restore(&mut self, snapshot: &Self::Snapshot) {
+            let mut st = self.state.lock().unwrap();
+            st.content = snapshot.clone();
+            st.change_count += 1;
+            st.restores.push(snapshot.clone());
+        }
+    }
 
     #[derive(Default)]
     struct RecordedOps {
@@ -1436,7 +1903,12 @@ mod tests {
             Ok(())
         }
 
-        fn post_paste(&mut self, text: &str, paste_keycode: u16) -> Result<(), ()> {
+        fn post_paste(
+            &mut self,
+            text: &str,
+            paste_keycode: u16,
+            _expected_pid: Option<i32>,
+        ) -> Result<(), PasteError> {
             let mut ops = self.ops.lock().unwrap();
             ops.chars.push_str(text);
             ops.paste_keycodes.push(paste_keycode);
@@ -1900,5 +2372,217 @@ mod tests {
 
         let ops = ops.lock().unwrap();
         assert_eq!(ops.paste_keycodes, vec![47]);
+    }
+
+    #[test]
+    fn quick_pastes_inside_restore_window_restore_original_clipboard_once() {
+        let (pb, pb_state) = MockPasteboard::new("original clipboard");
+        let slot = PasteRestoreSlot::new(pb, Duration::from_millis(750));
+        let t0 = Instant::now();
+
+        let count1 = slot.begin_paste("dictation 1");
+        slot.arm_restore_at(count1, t0 + Duration::from_millis(750), false);
+        assert_eq!(pb_state.lock().unwrap().content, "dictation 1");
+
+        // Second paste arrives 200ms later (inside the 750ms restore window).
+        let t1 = t0 + Duration::from_millis(200);
+        let count2 = slot.begin_paste("dictation 2");
+        slot.arm_restore_at(count2, t1 + Duration::from_millis(750), false);
+        assert_eq!(pb_state.lock().unwrap().content, "dictation 2");
+
+        // Original deadline (t0 + 750ms) must NOT restore yet.
+        assert!(matches!(
+            slot.fire_if_due(t0 + Duration::from_millis(750)),
+            TimerStep::Wait(_)
+        ));
+        assert_eq!(pb_state.lock().unwrap().content, "dictation 2");
+        assert!(pb_state.lock().unwrap().restores.is_empty());
+
+        // Settled deadline (t1 + 750ms) restores the original clipboard once and clears the slot.
+        assert!(matches!(
+            slot.fire_if_due(t1 + Duration::from_millis(750)),
+            TimerStep::Restored
+        ));
+        let st = pb_state.lock().unwrap();
+        assert_eq!(st.content, "original clipboard");
+        assert_eq!(st.restores, vec!["original clipboard"]);
+        assert!(!slot.has_pending());
+    }
+
+    #[test]
+    fn user_copy_between_quick_pastes_restores_new_copy_not_stale_snapshot() {
+        let (pb, pb_state) = MockPasteboard::new("stale pre-burst");
+        let slot = PasteRestoreSlot::new(pb, Duration::from_millis(750));
+        let t0 = Instant::now();
+
+        let count1 = slot.begin_paste("dictation 1");
+        slot.arm_restore_at(count1, t0 + Duration::from_millis(750), false);
+
+        // User copies something new while Dictation 1's restore is pending.
+        {
+            let mut st = pb_state.lock().unwrap();
+            st.content = "user newly copied".to_string();
+            st.change_count += 1;
+        }
+
+        let t1 = t0 + Duration::from_millis(150);
+        let count2 = slot.begin_paste("dictation 2");
+        slot.arm_restore_at(count2, t1 + Duration::from_millis(750), false);
+        assert_eq!(pb_state.lock().unwrap().content, "dictation 2");
+
+        assert!(matches!(
+            slot.fire_if_due(t1 + Duration::from_millis(750)),
+            TimerStep::Restored
+        ));
+        let st = pb_state.lock().unwrap();
+        assert_eq!(st.content, "user newly copied");
+        assert_eq!(st.restores, vec!["user newly copied"]);
+        assert!(!slot.has_pending());
+    }
+
+    #[test]
+    fn focus_switch_during_modifier_wait_aborts_paste_and_keeps_transcript() {
+        let (pb, pb_state) = MockPasteboard::new("previous clipboard");
+        let slot = PasteRestoreSlot::new(pb, Duration::from_millis(750));
+        let pid = Arc::new(AtomicI32::new(100));
+        let mut polls = 0usize;
+        let mut posted = false;
+        let mut fallback_copied = Vec::new();
+
+        // Simulate initial pid_matches check passing before write.
+        assert!(pid_matches_fn(
+            &|| Some(pid.load(Ordering::SeqCst)),
+            Some(100)
+        ));
+
+        let result = execute_paste_sequence(
+            &slot,
+            "dictated transcript",
+            KeyCode::ANSI_V,
+            Some(100),
+            PasteHooks {
+                is_right_option_down: || {
+                    polls += 1;
+                    if polls == 2 {
+                        // User switches apps while holding Right Option.
+                        pid.store(200, Ordering::SeqCst);
+                    }
+                    polls < 3
+                },
+                frontmost_pid: || Some(pid.load(Ordering::SeqCst)),
+                post_cmd_v: |_kc| {
+                    posted = true;
+                    Ok(())
+                },
+                copy_fallback: |text: &str| fallback_copied.push(text.to_string()),
+                sleep: |_dur| {},
+            },
+            false,
+        );
+
+        assert_eq!(result, Err(PasteError::FocusChanged));
+        assert!(!posted, "Cmd+V must be skipped after focus mismatch");
+        assert!(
+            !slot.has_pending(),
+            "pending restore must be cancelled on focus mismatch"
+        );
+        assert!(fallback_copied.is_empty());
+        let st = pb_state.lock().unwrap();
+        assert_eq!(st.content, "dictated transcript");
+        assert!(st.restores.is_empty());
+    }
+
+    #[test]
+    fn modifier_held_timeout_aborts_paste_cancels_restore_and_notifies_hud() {
+        let (pb, pb_state) = MockPasteboard::new("previous clipboard");
+        let slot = Arc::new(PasteRestoreSlot::new(pb, Duration::from_millis(750)));
+        let pid = Arc::new(AtomicI32::new(100));
+        let ops = Arc::new(Mutex::new(RecordedOps::default()));
+
+        struct TimeoutPasteBackend {
+            slot: Arc<PasteRestoreSlot<MockPasteboard>>,
+            pid: Arc<AtomicI32>,
+            ops: Arc<Mutex<RecordedOps>>,
+        }
+
+        impl TypeBackend for TimeoutPasteBackend {
+            fn frontmost_pid(&self) -> Option<i32> {
+                Some(self.pid.load(Ordering::SeqCst))
+            }
+            fn post_backspace(&mut self) -> Result<(), ()> {
+                Ok(())
+            }
+            fn post_char(&mut self, _ch: char) -> Result<(), ()> {
+                Ok(())
+            }
+            fn post_paste(
+                &mut self,
+                text: &str,
+                paste_keycode: u16,
+                expected_pid: Option<i32>,
+            ) -> Result<(), PasteError> {
+                let ops = Arc::clone(&self.ops);
+                execute_paste_sequence(
+                    &self.slot,
+                    text,
+                    paste_keycode,
+                    expected_pid,
+                    PasteHooks {
+                        is_right_option_down: || true,
+                        frontmost_pid: || self.frontmost_pid(),
+                        post_cmd_v: |kc| {
+                            ops.lock().unwrap().paste_keycodes.push(kc);
+                            Ok(())
+                        },
+                        copy_fallback: |fallback: &str| {
+                            ops.lock().unwrap().copied.push(fallback.to_string())
+                        },
+                        sleep: |_dur| {},
+                    },
+                    false,
+                )
+            }
+            fn post_newline(&mut self, _shift: bool) -> Result<(), ()> {
+                Ok(())
+            }
+            fn post_return(&mut self) -> Result<(), ()> {
+                self.ops.lock().unwrap().returns += 1;
+                Ok(())
+            }
+            fn copy_to_clipboard(&mut self, text: &str) {
+                self.ops.lock().unwrap().copied.push(text.to_string());
+            }
+            fn on_focus_lost(&mut self, session_id: u64, copied: bool) {
+                self.ops
+                    .lock()
+                    .unwrap()
+                    .focus_lost_events
+                    .push((session_id, copied));
+            }
+            fn sleep(&self, _dur: Duration) {}
+        }
+
+        let worker = TypeWorker::spawn_with_backend(TimeoutPasteBackend {
+            slot: Arc::clone(&slot),
+            pid,
+            ops: Arc::clone(&ops),
+        });
+        worker.set_paste_fallback_chars(5);
+        let app = Some(ActiveApp {
+            pid: 100,
+            bundle_id: Some("com.apple.Notes".into()),
+        });
+        worker.enqueue_diff_traced(42, 0, "kept on clipboard".into(), app.clone(), true, None);
+        worker.enqueue_enter(42, app);
+        worker.shutdown();
+
+        let ops = ops.lock().unwrap();
+        assert!(ops.paste_keycodes.is_empty());
+        assert_eq!(ops.returns, 0);
+        assert_eq!(ops.focus_lost_events, vec![(42, true)]);
+        assert!(!slot.has_pending());
+        let st = pb_state.lock().unwrap();
+        assert_eq!(st.content, "kept on clipboard");
+        assert!(st.restores.is_empty());
     }
 }
