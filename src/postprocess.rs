@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -96,6 +96,8 @@ struct RawConfig {
     #[serde(default)]
     lang: BTreeMap<String, RawLangRules>,
     #[serde(default)]
+    vocab: Vec<String>,
+    #[serde(default)]
     regex: Vec<RawRegexRule>,
 }
 
@@ -146,6 +148,8 @@ pub struct PostProcessor {
     raw_fillers: Vec<String>,
     raw_replacements: BTreeMap<String, String>,
     raw_lang_replacements: BTreeMap<String, BTreeMap<String, String>>,
+    vocab_map: HashMap<String, String>,
+    vocab_max_tokens: usize,
     regex_set: RegexSet,
     regex_rules: Vec<RegexRule>,
     replacement_count: usize,
@@ -161,6 +165,7 @@ impl Default for PostProcessor {
             &default_fillers(),
             BTreeMap::new(),
             BTreeMap::new(),
+            Vec::new(),
             Vec::new(),
         )
         .expect("default PostProcessor rules must compile")
@@ -274,13 +279,20 @@ impl PostProcessor {
             .into_iter()
             .map(|(code, rules)| (code.to_ascii_lowercase(), rules.replacements))
             .collect();
-        Self::from_parts(&raw.fillers, raw.replacements, lang_replacements, raw.regex)
+        Self::from_parts(
+            &raw.fillers,
+            raw.replacements,
+            lang_replacements,
+            raw.vocab,
+            raw.regex,
+        )
     }
 
     fn from_parts(
         fillers: &[String],
         replacements: BTreeMap<String, String>,
         lang_replacements: BTreeMap<String, BTreeMap<String, String>>,
+        vocab_terms: Vec<String>,
         regex_defs: Vec<RawRegexRule>,
     ) -> Result<Self, String> {
         let replacement_count = replacements.keys().filter(|k| !k.trim().is_empty()).count()
@@ -289,6 +301,23 @@ impl PostProcessor {
                 .flat_map(|m| m.keys())
                 .filter(|k| !k.trim().is_empty())
                 .count();
+
+        let mut vocab_map = HashMap::new();
+        let mut vocab_max_tokens = 1usize;
+        for term in vocab_terms {
+            let trimmed = term.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = normalize_vocab_key(trimmed);
+            if key.is_empty() {
+                continue;
+            }
+            let token_count = trimmed.split_whitespace().count().max(1);
+            // Cap window expansion so multi-word exact matches stay bounded in O(N).
+            vocab_max_tokens = vocab_max_tokens.max(token_count.max(3)).min(6);
+            vocab_map.insert(key, trimmed.to_string());
+        }
 
         let mut regex_patterns = Vec::with_capacity(regex_defs.len());
         let mut regex_rules = Vec::with_capacity(regex_defs.len());
@@ -308,6 +337,8 @@ impl PostProcessor {
             raw_fillers: fillers.to_vec(),
             raw_replacements: replacements,
             raw_lang_replacements: lang_replacements,
+            vocab_map,
+            vocab_max_tokens,
             regex_set,
             regex_rules,
             replacement_count,
@@ -461,7 +492,7 @@ impl PostProcessor {
     }
 
     pub fn has_custom_rules(&self) -> bool {
-        self.replacement_count > 0 || !self.regex_rules.is_empty()
+        self.replacement_count > 0 || !self.regex_rules.is_empty() || !self.vocab_map.is_empty()
     }
 
     /// Process `text` and return only the resulting string.
@@ -471,7 +502,7 @@ impl PostProcessor {
 
     /// Process `text` through Pass 1 (pre-romanization `AhoCorasick` + inline space/punctuation
     /// cleanup), optional Tier-1 romanization, Pass 2 (post-romanization `AhoCorasick` on
-    /// non-replacement spans only), quote/auto-punctuation cleanup,
+    /// non-replacement spans only), exact normalized `vocab`, quote/auto-punctuation cleanup,
     /// and Pass 3 (`RegexSet` rules), also reporting whether the first non-whitespace token
     /// came from a replacement.
     pub fn process_with_meta(&mut self, text: &str, opts: &PostProcessOptions) -> ProcessedText {
@@ -633,13 +664,34 @@ impl PostProcessor {
         // on non-replacement segments only so Pass 1 outputs can never chain or cycle.
         let mut post_segments: Vec<(String, bool)> = Vec::new();
         let mut cursor = 0usize;
-        let push_plain = |dst: &mut Vec<(String, bool)>, seg: &str| {
+        let mut vocab_leading_hit: Option<bool> = None;
+        let mut push_plain = |dst: &mut Vec<(String, bool)>, seg: &str| {
             let owned = if opts.romanize_output && has_romanizable_chars(seg) {
                 romanize_text(seg, opts.language_code.as_deref())
             } else {
                 seg.to_string()
             };
+            let before_len = dst.len();
             apply_post_replacements(dst, &owned, &cached.post, preserve_exact_casing);
+            if !self.vocab_map.is_empty() {
+                for (part, protected) in &mut dst[before_len..] {
+                    if !*protected {
+                        let replaced =
+                            apply_exact_vocab(part, &self.vocab_map, self.vocab_max_tokens);
+                        if let Some((out, _matched_any, leading_matched)) = replaced {
+                            if vocab_leading_hit.is_none()
+                                && out.chars().any(|c| !c.is_whitespace())
+                            {
+                                vocab_leading_hit = Some(leading_matched);
+                            }
+                            *part = out;
+                            if leading_matched {
+                                *protected = true;
+                            }
+                        }
+                    }
+                }
+            }
         };
         for &(start, end) in &repl_ranges {
             if start > cursor {
@@ -679,7 +731,8 @@ impl PostProcessor {
             .iter()
             .flat_map(|(s, prot)| s.chars().map(move |ch| (ch, *prot)))
             .find(|(ch, _)| !ch.is_whitespace())
-            .is_some_and(|(_, prot)| prot);
+            .is_some_and(|(_, prot)| prot)
+            || vocab_leading_hit.unwrap_or(false);
 
         if self.regex_set.is_empty() {
             return ProcessedText {
@@ -870,6 +923,128 @@ pub fn raw_ended_sentence(raw: &str) -> bool {
         }
     }
     false
+}
+
+fn normalize_vocab_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_vocab_punct(ch: char) -> bool {
+    ch.is_ascii_punctuation() || matches!(ch, '…' | '“' | '”' | '‘' | '’' | '—' | '–')
+}
+
+/// Exact normalized matching (case + whitespace / split words only — zero edit distance).
+/// Stops window expansion across punctuation so `"tiny, dictate"` never merges into `"TinyDictate"`.
+/// Returns `(output, matched_any, matched_first_non_ws)`.
+fn apply_exact_vocab(
+    text: &str,
+    vocab_map: &HashMap<String, String>,
+    max_tokens: usize,
+) -> Option<(String, bool, bool)> {
+    if text.is_empty() || vocab_map.is_empty() {
+        return None;
+    }
+    let first_non_ws_byte = text
+        .char_indices()
+        .find(|&(_, c)| !c.is_whitespace())
+        .map(|(i, _)| i);
+    let mut tokens: Vec<(usize, usize)> = Vec::new();
+    let mut in_tok = false;
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if in_tok {
+                tokens.push((start, idx));
+                in_tok = false;
+            }
+        } else if !in_tok {
+            start = idx;
+            in_tok = true;
+        }
+    }
+    if in_tok {
+        tokens.push((start, text.len()));
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+    let mut leading_matched = false;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        let (tok_start, _) = tokens[i];
+        let first_slice = &text[tokens[i].0..tokens[i].1];
+        let lead_trim = first_slice
+            .char_indices()
+            .find(|&(_, c)| !is_vocab_punct(c))
+            .map(|(off, _)| off)
+            .unwrap_or(first_slice.len());
+        let core_start = tok_start + lead_trim;
+        if core_start >= tokens[i].1 {
+            i += 1;
+            continue;
+        }
+
+        let mut best: Option<(usize, usize, &str)> = None;
+        let mut norm_key = String::new();
+        let limit = (i + max_tokens).min(tokens.len());
+
+        for (j, &(j_start, j_end)) in tokens.iter().enumerate().take(limit).skip(i) {
+            let slice_start = if j == i { core_start } else { j_start };
+            let slice = &text[slice_start..j_end];
+            let trail_trim = slice
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !is_vocab_punct(c))
+                .map(|(off, c)| off + c.len_utf8())
+                .unwrap_or(0);
+            if trail_trim == 0 {
+                break;
+            }
+            let core_part = &slice[..trail_trim];
+            let has_leading_punct = j > i && is_vocab_punct(slice.chars().next().unwrap_or(' '));
+            if has_leading_punct {
+                break;
+            }
+            norm_key.push_str(&normalize_vocab_key(core_part));
+            let core_end = slice_start + trail_trim;
+            if let Some(canonical) = vocab_map.get(&norm_key)
+                && is_word_boundary_ok(text, core_start, core_end, false)
+            {
+                best = Some((j, core_end, canonical.as_str()));
+            }
+            // Do not join across trailing punctuation (e.g., "tiny, dictate").
+            if trail_trim < slice.len() {
+                break;
+            }
+        }
+
+        if let Some((end_tok, core_end, canonical)) = best {
+            if first_non_ws_byte.is_some_and(|b| core_start <= b && core_end > b) {
+                leading_matched = true;
+            }
+            out.push_str(&text[cursor..core_start]);
+            out.push_str(canonical);
+            cursor = core_end;
+            changed = true;
+            i = end_tok + 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some((out, true, leading_matched))
 }
 
 /// Apply final whole-dictation formatting (strip trailing period on single-sentence chat messages,
@@ -1901,6 +2076,66 @@ mod tests {
         assert!(raw_ended_sentence("Done, period,"));
         // Word-boundary check: must not trigger on a word merely ending in "period".
         assert!(!raw_ended_sentence("superperiod"));
+    }
+
+    #[test]
+    fn vocab_exact_normalized_matching_handles_split_words_and_zero_edit_distance() {
+        let toml = r#"
+vocab = ["TinyDictate", "OpenAI", "Kubernetes", "Open Source", "FooBar", "foobar", "కళ"]
+
+[replacements]
+"open ai" = "OpenAI Custom"
+
+[lang.en.replacements]
+"kubernetes" = "k8s"
+"#;
+        let mut proc = PostProcessor::from_toml(toml).unwrap();
+        let opts = PostProcessOptions {
+            language_code: Some("en".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            proc.process("I tried tiny dictate and TINY   DICTATE today.", &opts),
+            "I tried TinyDictate and TinyDictate today."
+        );
+        // Joined form and multi-word canonical form match exactly.
+        assert_eq!(
+            proc.process("tinydictate loves opensource and open source.", &opts),
+            "TinyDictate loves Open Source and Open Source."
+        );
+        // Punctuation adjacent to matched phrase is preserved; internal punctuation stops joining.
+        assert_eq!(
+            proc.process("Use (tiny dictate), please.", &opts),
+            "Use (TinyDictate), please."
+        );
+        assert_eq!(proc.process("tiny, dictate", &opts), "tiny, dictate");
+        // Zero edit distance: near-misses must NOT match.
+        assert_eq!(
+            proc.process("tiny dictat kubernete", &opts),
+            "tiny dictat kubernete"
+        );
+        // Explicit [replacements] and [lang.<code>.replacements] always win over vocab.
+        assert_eq!(proc.process("open ai", &opts), "OpenAI Custom");
+        assert_eq!(proc.process("kubernetes", &opts), "k8s");
+        // Partial word substring boundary must NOT match.
+        assert_eq!(proc.process("mytinydictate", &opts), "mytinydictate");
+        // Casing preservation in Terminal/IDE keeps canonical vocab form.
+        let term = PostProcessOptions {
+            language_code: Some("en".into()),
+            bundle_id: Some("com.apple.Terminal".into()),
+            ..Default::default()
+        };
+        assert_eq!(proc.process("tiny dictate", &term), "TinyDictate");
+        // Case-insensitive duplicate in vocab is deterministic (last entry wins cleanly).
+        assert_eq!(proc.process("FOOBAR", &opts), "foobar");
+        // Indic virama / ZWJ / ZWNJ block partial-conjunct vocab matches.
+        let te = PostProcessOptions {
+            language_code: Some("te".into()),
+            ..Default::default()
+        };
+        assert_eq!(proc.process("కళ\u{0C4D}ల", &te), "కళ\u{0C4D}ల");
+        assert_eq!(proc.process("కళ\u{200D}ల", &te), "కళ\u{200D}ల");
     }
 
     #[test]

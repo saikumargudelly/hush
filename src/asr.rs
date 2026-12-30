@@ -1519,6 +1519,8 @@ mod tests {
         let policy = NewlinePolicy::PlainReturn;
         let mut postproc = PostProcessor::from_toml(
             r#"
+vocab = ["TinyDictate"]
+
 [replacements]
 "ampersand" = "And"
 "#,
@@ -1568,6 +1570,61 @@ mod tests {
         assert_eq!(screen_tracked, "And then we ship.");
         assert_eq!(typed, screen_tracked);
 
+        // Non-leading vocab hit must NOT mark "And" as protected — "And" still lowercases.
+        let non_leading = postproc.process_with_meta("And then tiny dictate", &opts);
+        assert!(!non_leading.leading_is_replacement);
+        assert_eq!(
+            crate::inject::apply_continuation_join(
+                &non_leading.text,
+                ended_sentence,
+                non_leading.leading_is_replacement
+            ),
+            "and then TinyDictate"
+        );
     }
 
+    #[test]
+    fn vocab_phrase_split_across_two_commits_matches_tracked_and_final() {
+        let word = |text: &str, join: bool| Word {
+            text: text.into(),
+            start: 0.0,
+            end: 0.0,
+            join,
+        };
+        let policy = NewlinePolicy::PlainReturn;
+        let mut postproc = PostProcessor::from_toml(r#"vocab = ["TinyDictate"]"#).unwrap();
+        let opts = PostProcessOptions {
+            language_code: Some("en".into()),
+            bundle_id: Some("com.apple.TextEdit".into()),
+            ..Default::default()
+        };
+
+        let mut tracked = String::new();
+        let mut pending = false;
+        let mut typed = String::new();
+        for ev in [
+            Event::Commit(vec![word("tiny", false)]),
+            Event::Commit(vec![word("dictate", false)]),
+        ] {
+            let prev = tracked.clone();
+            apply_final_events_with_policy(&mut tracked, &mut pending, &[ev], policy);
+            let (bs, add) = compute_text_diff(&prev, &tracked);
+            for _ in 0..bs {
+                typed.pop();
+            }
+            typed.push_str(&add);
+        }
+        assert_eq!(tracked, "tiny dictate");
+        assert_eq!(typed, tracked);
+
+        let processed = postproc.process(&tracked, &opts);
+        let finalized = finalize_transcript(&processed, &opts);
+        assert_eq!(finalized, "TinyDictate");
+        let (bs, add) = compute_text_diff(&tracked, &finalized);
+        for _ in 0..bs {
+            typed.pop();
+        }
+        typed.push_str(&add);
+        assert_eq!(typed, finalized);
+    }
 }
