@@ -12,7 +12,10 @@ use tinyasr::{
 
 use crate::diag::UtteranceTrace;
 use crate::models_manifest::{VAD_LOCAL_FILE, find_language, is_language_installed_in, models_dir};
-use crate::postprocess::{PostProcessOptions, PostProcessor, dictionary_path, finalize_transcript};
+use crate::postprocess::{
+    NewlinePolicy, PostProcessOptions, PostProcessor, apply_newline_policy, dictionary_path,
+    finalize_transcript, newline_policy,
+};
 
 /// RMS energy threshold for trailing-silence trimming (~-40 dBFS).
 pub const SILENCE_RMS_THRESHOLD: f32 = 0.01;
@@ -201,6 +204,9 @@ struct ActiveSession {
     cap_triggered: bool,
     /// Accumulated committed transcript text (replaced in full on `Event::Replace`).
     committed_raw: String,
+    /// True when a streaming commit ended with a newline under `ReplaceWithSpace`, so the next
+    /// non-empty commit gets a single separating space even if `Word::join` is true.
+    pending_nl_sep: bool,
     /// Latest normalized partial text seen from `tinyasr`, used to refresh silence activity tracking.
     last_partial_raw: String,
     /// Timestamp when Silero VAD triggered end-of-turn (if stopped automatically).
@@ -404,6 +410,7 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                     total_samples: 0,
                     cap_triggered: false,
                     committed_raw: String::new(),
+                    pending_nl_sep: false,
                     last_partial_raw: String::new(),
                     vad_end: None,
                     trace,
@@ -430,25 +437,38 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                 let accepted = &f32_chunk[..accepted_len];
 
                 let events = sess.session.push(accepted);
+                let nl_policy = newline_policy(sess.postprocess.bundle_id.as_deref());
 
                 for event in events {
                     match event {
                         Event::Commit(words) => {
-                            let raw = join_words(&words);
+                            let raw = apply_newline_policy(&join_words(&words), nl_policy);
                             sess.trace.asr_emit(1, false, &raw);
                             if !raw.is_empty() {
                                 sess.silence.note_activity();
-                                apply_commit_text(&mut sess.committed_raw, &words, false);
                             }
+                            apply_commit_text_with_policy(
+                                &mut sess.committed_raw,
+                                &mut sess.pending_nl_sep,
+                                &words,
+                                false,
+                                nl_policy,
+                            );
                             sess.last_partial_raw.clear();
                         }
                         Event::Replace(words) => {
-                            let raw = join_words(&words);
+                            let raw = apply_newline_policy(&join_words(&words), nl_policy);
                             sess.trace.asr_emit(1, false, &raw);
                             if !raw.is_empty() {
                                 sess.silence.note_activity();
                             }
-                            apply_commit_text(&mut sess.committed_raw, &words, true);
+                            apply_commit_text_with_policy(
+                                &mut sess.committed_raw,
+                                &mut sess.pending_nl_sep,
+                                &words,
+                                true,
+                                nl_policy,
+                            );
                             sess.last_partial_raw.clear();
                         }
                         Event::Partial { open, tail } => {
@@ -498,7 +518,13 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, on_event: impl Fn(AsrEvent)) {
                     }
                 };
                 let finish_events = sess.session.finish();
-                apply_final_events(&mut sess.committed_raw, &finish_events);
+                let nl_policy = newline_policy(sess.postprocess.bundle_id.as_deref());
+                apply_final_events_with_policy(
+                    &mut sess.committed_raw,
+                    &mut sess.pending_nl_sep,
+                    &finish_events,
+                    nl_policy,
+                );
                 let asr_final = Instant::now();
                 let raw_final = std::mem::take(&mut sess.committed_raw);
                 sess.trace.asr_emit(1, true, &raw_final);
@@ -685,11 +711,21 @@ fn note_partial_activity(
     }
 }
 
-/// Apply `Event::Commit` (append) or `Event::Replace` (overwrite entire transcript).
-fn apply_commit_text(committed_raw: &mut String, words: &[Word], replace: bool) {
+/// Apply `Event::Commit` (append) or `Event::Replace` (overwrite entire transcript),
+/// normalizing newlines per `policy` before live text is tracked or diffed.
+/// `pending_nl_sep` carries a deferred single space across split-commit newline runs under
+/// `ReplaceWithSpace` so `Word::join` chunks never fuse while trailing breaks stay clean.
+fn apply_commit_text_with_policy(
+    committed_raw: &mut String,
+    pending_nl_sep: &mut bool,
+    words: &[Word],
+    replace: bool,
+    policy: NewlinePolicy,
+) {
     let raw = join_words(words);
     if replace {
-        *committed_raw = raw;
+        *committed_raw = apply_newline_policy(&raw, policy);
+        *pending_nl_sep = false;
         return;
     }
     if raw.is_empty() {
@@ -699,20 +735,55 @@ fn apply_commit_text(committed_raw: &mut String, words: &[Word], replace: bool) 
         .iter()
         .find(|w| !w.text.is_empty())
         .is_some_and(|w| w.join);
+    if policy == NewlinePolicy::ReplaceWithSpace {
+        let ends_with_nl = raw.ends_with(['\n', '\r']);
+        let starts_with_nl = raw.starts_with(['\n', '\r']);
+        let normalized = apply_newline_policy(&raw, policy);
+        if normalized.is_empty() {
+            if !committed_raw.is_empty() && (ends_with_nl || starts_with_nl) {
+                *pending_nl_sep = true;
+            }
+            return;
+        }
+        let need_space = !committed_raw.is_empty()
+            && !committed_raw.ends_with([' ', '\t'])
+            && (*pending_nl_sep || !first_join || starts_with_nl);
+        if need_space {
+            committed_raw.push(' ');
+        }
+        committed_raw.push_str(&normalized);
+        *pending_nl_sep = ends_with_nl;
+        return;
+    }
     if !committed_raw.is_empty() && !first_join {
         committed_raw.push(' ');
     }
     committed_raw.push_str(&raw);
 }
 
-fn apply_final_events(committed_raw: &mut String, events: &[Event]) {
+fn apply_final_events_with_policy(
+    committed_raw: &mut String,
+    pending_nl_sep: &mut bool,
+    events: &[Event],
+    policy: NewlinePolicy,
+) {
     for event in events {
         match event {
-            Event::Commit(words) => apply_commit_text(committed_raw, words, false),
-            Event::Replace(words) => apply_commit_text(committed_raw, words, true),
+            Event::Commit(words) => {
+                apply_commit_text_with_policy(committed_raw, pending_nl_sep, words, false, policy);
+            }
+            Event::Replace(words) => {
+                apply_commit_text_with_policy(committed_raw, pending_nl_sep, words, true, policy);
+            }
             Event::Partial { .. } | Event::Language(_) | Event::Eou { .. } => {}
         }
     }
+}
+
+#[cfg(test)]
+fn apply_final_events(committed_raw: &mut String, events: &[Event]) {
+    let mut pending = false;
+    apply_final_events_with_policy(committed_raw, &mut pending, events, NewlinePolicy::PlainReturn);
 }
 
 /// Count `chunk_len` samples against `max_samples`. Returns `(accepted_len, hit_cap)`,
@@ -1213,5 +1284,153 @@ mod tests {
 
         // One more 32 ms silent frame crosses 2.2 s and triggers immediately.
         assert!(tracker.observe_probability(frame, 0.05));
+    }
+
+    #[test]
+    fn replace_event_spanning_double_newline_matches_terminal_backspace_count() {
+        let word = |text: &str, join: bool| Word {
+            text: text.into(),
+            start: 0.0,
+            end: 0.0,
+            join,
+        };
+        let mut committed = String::new();
+        let mut pending_nl_sep = false;
+        let initial = vec![
+            word("first", false),
+            word("para", false),
+            word("\n\n", true),
+            word("second", true),
+            word("para", false),
+        ];
+        apply_final_events_with_policy(
+            &mut committed,
+            &mut pending_nl_sep,
+            &[Event::Commit(initial)],
+            NewlinePolicy::ReplaceWithSpace,
+        );
+        // Terminal actually received "first para second para" (22 chars, not 24).
+        assert_eq!(committed, "first para second para");
+
+        let mut next = committed.clone();
+        let mut next_pending = pending_nl_sep;
+        let replacement = vec![word("first", false), word("end", false)];
+        apply_final_events_with_policy(
+            &mut next,
+            &mut next_pending,
+            &[Event::Replace(replacement)],
+            NewlinePolicy::ReplaceWithSpace,
+        );
+        assert_eq!(next, "first end");
+
+        // Backspace count must match the normalized string typed in the terminal.
+        let (backspaces, append) = compute_text_diff(&committed, &next);
+        assert_eq!(backspaces, "para second para".chars().count());
+        assert_eq!(append, "end");
+    }
+
+    #[test]
+    fn split_newline_commits_and_finish_session_keep_tracked_text_equal_to_typed() {
+        let word = |text: &str, join: bool| Word {
+            text: text.into(),
+            start: 0.0,
+            end: 0.0,
+            join,
+        };
+        let policy = NewlinePolicy::ReplaceWithSpace;
+
+        // Case A: "\n" at end of commit 1 + "\n" at start of commit 2.
+        let mut tracked = String::new();
+        let mut pending = false;
+        let mut typed = String::new();
+        for batch in [
+            vec![word("first", false), word("para", false), word("\n", true)],
+            vec![word("\n", true), word("second", true), word("para", false)],
+        ] {
+            let prev = tracked.clone();
+            apply_commit_text_with_policy(&mut tracked, &mut pending, &batch, false, policy);
+            let (bs, add) = compute_text_diff(&prev, &tracked);
+            for _ in 0..bs {
+                typed.pop();
+            }
+            typed.push_str(&add);
+        }
+        assert_eq!(tracked, "first para second para");
+        assert_eq!(typed, tracked);
+
+        // Case B: standalone "\n\n" commit followed by a join=true commit, then FinishSession.
+        let mut tracked_b = String::new();
+        let mut pending_b = false;
+        let mut typed_b = String::new();
+        for ev in [
+            Event::Commit(vec![word("alpha", false)]),
+            Event::Commit(vec![word("\n\n", true)]),
+            Event::Commit(vec![word("beta", true)]),
+            Event::Commit(vec![word("\n\n", true)]),
+        ] {
+            let prev = tracked_b.clone();
+            apply_final_events_with_policy(&mut tracked_b, &mut pending_b, &[ev], policy);
+            let (bs, add) = compute_text_diff(&prev, &tracked_b);
+            for _ in 0..bs {
+                typed_b.pop();
+            }
+            typed_b.push_str(&add);
+        }
+        assert_eq!(tracked_b, "alpha beta");
+        assert_eq!(typed_b, tracked_b);
+
+        // FinishSession adds a final sentence after live output; postprocess + finalize match typed.
+        let prev = tracked_b.clone();
+        apply_final_events_with_policy(
+            &mut tracked_b,
+            &mut pending_b,
+            &[Event::Commit(vec![word("gamma.", false)])],
+            policy,
+        );
+        let (bs, add) = compute_text_diff(&prev, &tracked_b);
+        for _ in 0..bs {
+            typed_b.pop();
+        }
+        typed_b.push_str(&add);
+        let opts = PostProcessOptions {
+            bundle_id: Some("com.apple.Terminal".into()),
+            ..Default::default()
+        };
+        let finalized = finalize_transcript(&tracked_b, &opts);
+        assert_eq!(finalized, "alpha beta gamma.");
+        assert_eq!(typed_b, finalized);
+    }
+
+    #[test]
+    fn commit_newline_then_replace_rewriting_alpha_then_commit_matches_typed() {
+        let word = |text: &str, join: bool| Word {
+            text: text.into(),
+            start: 0.0,
+            end: 0.0,
+            join,
+        };
+        let policy = NewlinePolicy::ReplaceWithSpace;
+
+        let mut tracked = String::new();
+        let mut pending = false;
+        let mut typed = String::new();
+        for ev in [
+            Event::Commit(vec![word("alpha", false)]),
+            Event::Commit(vec![word("\n\n", true)]),
+            Event::Replace(vec![word("alpha-revised", false)]),
+            Event::Commit(vec![word("beta", false)]),
+        ] {
+            let prev = tracked.clone();
+            apply_final_events_with_policy(&mut tracked, &mut pending, &[ev], policy);
+            let (bs, add) = compute_text_diff(&prev, &tracked);
+            for _ in 0..bs {
+                typed.pop();
+            }
+            typed.push_str(&add);
+        }
+        assert_eq!(tracked, "alpha-revised beta");
+        assert_eq!(typed, tracked);
+        assert!(!tracked.contains("  "));
+        assert!(!pending);
     }
 }

@@ -64,6 +64,8 @@ const IDE_OR_TERMINAL_BUNDLE_IDS: &[&str] = &[
     "io.alacritty",
     "com.github.wez.wezterm",
     "co.zeit.hyper",
+    // Tabby's official electron-builder.yml appId is `org.tabby`; keep `dev.tabby` for legacy builds.
+    "org.tabby",
     "dev.tabby",
     "com.microsoft.vscode",
     "com.microsoft.vscodeinsiders",
@@ -732,13 +734,73 @@ pub fn is_terminal_or_ide(bundle_id: Option<&str>) -> bool {
     })
 }
 
-/// Apply final whole-dictation formatting (strip trailing period on single-sentence chat messages).
+const NATIVE_EDITOR_BUNDLE_IDS: &[&str] = &[
+    "com.apple.textedit",
+    "com.apple.notes",
+    "com.apple.mail",
+    "com.apple.iwork.pages",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewlinePolicy {
+    /// Terminals and IDEs: replace newlines with a single space so no command runs.
+    ReplaceWithSpace,
+    /// Chat apps, browsers, and unlisted apps: emit `Shift+Return`, never plain `Return`.
+    ShiftReturn,
+    /// Explicit native editor allowlist only: plain `Return` is allowed.
+    PlainReturn,
+}
+
+pub fn newline_policy(bundle_id: Option<&str>) -> NewlinePolicy {
+    if is_terminal_or_ide(bundle_id) {
+        return NewlinePolicy::ReplaceWithSpace;
+    }
+    if bundle_id.is_some_and(|id| {
+        let lower = id.to_ascii_lowercase();
+        NATIVE_EDITOR_BUNDLE_IDS.contains(&lower.as_str())
+    }) {
+        return NewlinePolicy::PlainReturn;
+    }
+    NewlinePolicy::ShiftReturn
+}
+
+/// Replace newline runs (`\r\n`, `\n`, `\r`) with a single ASCII space when `policy`
+/// is `ReplaceWithSpace`, collapsing adjacent horizontal whitespace around the break.
+pub fn apply_newline_policy(text: &str, policy: NewlinePolicy) -> String {
+    if policy != NewlinePolicy::ReplaceWithSpace || !text.contains(['\n', '\r']) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut saw_newline = false;
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\r' {
+            saw_newline = true;
+            continue;
+        }
+        if saw_newline {
+            if ch == ' ' || ch == '\t' {
+                if out.is_empty() || out.ends_with(' ') || out.ends_with('\t') {
+                    continue;
+                }
+            } else if !out.is_empty() && !out.ends_with(' ') && !out.ends_with('\t') {
+                out.push(' ');
+            }
+            saw_newline = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Apply final whole-dictation formatting (strip trailing period on single-sentence chat messages,
+/// and replace newlines with spaces in terminals and IDEs).
 pub fn finalize_transcript(full_text: &str, opts: &PostProcessOptions) -> String {
-    if is_chat_app(opts.bundle_id.as_deref()) {
+    let base = if is_chat_app(opts.bundle_id.as_deref()) {
         strip_single_sentence_period(full_text)
     } else {
         full_text.to_string()
-    }
+    };
+    apply_newline_policy(&base, newline_policy(opts.bundle_id.as_deref()))
 }
 
 fn is_word_boundary_ok(text: &str, start: usize, end: usize, is_filler: bool) -> bool {
@@ -1643,6 +1705,99 @@ mod tests {
             proc.process("hello. new line world", &no_fillers),
             "hello.\nworld"
         );
+    }
+
+    #[test]
+    fn newline_policy_covers_terminals_ides_native_editors_and_defaults_to_shift_return() {
+        for bundle in [
+            "com.apple.Terminal",
+            "com.googlecode.iterm2",
+            "dev.warp.Warp-Stable",
+            "com.mitchellh.ghostty",
+            "com.github.wez.wezterm",
+            "net.kovidgoyal.kitty",
+            "org.alacritty",
+            "io.alacritty",
+            "co.zeit.hyper",
+            "org.tabby",
+            "dev.tabby",
+            "com.microsoft.VSCode",
+            "com.jetbrains.intellij",
+            "com.jetbrains.pycharm",
+            "dev.zed.Zed",
+            "com.apple.dt.Xcode",
+        ] {
+            assert_eq!(
+                newline_policy(Some(bundle)),
+                NewlinePolicy::ReplaceWithSpace,
+                "expected ReplaceWithSpace for {bundle}"
+            );
+        }
+
+        for bundle in [
+            "com.apple.TextEdit",
+            "com.apple.Notes",
+            "com.apple.mail",
+            "com.apple.iWork.Pages",
+        ] {
+            assert_eq!(
+                newline_policy(Some(bundle)),
+                NewlinePolicy::PlainReturn,
+                "expected PlainReturn for {bundle}"
+            );
+        }
+
+        for bundle in [
+            Some("com.tinyspeck.slackmacgap"),
+            Some("com.google.Chrome"),
+            Some("com.apple.Safari"),
+            Some("company.thebrowser.Browser"),
+            Some("org.mozilla.firefox"),
+            Some("md.obsidian"),
+            Some("notion.id"),
+            Some("com.example.unknown"),
+            None,
+        ] {
+            assert_eq!(
+                newline_policy(bundle),
+                NewlinePolicy::ShiftReturn,
+                "expected ShiftReturn for {bundle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_newline_policy_collapses_newlines_only_for_replace_with_space() {
+        let p = NewlinePolicy::ReplaceWithSpace;
+        assert_eq!(apply_newline_policy("hello\nworld", p), "hello world");
+        assert_eq!(apply_newline_policy("hello\n\nworld", p), "hello world");
+        assert_eq!(apply_newline_policy("hello \n\n world", p), "hello world");
+        assert_eq!(apply_newline_policy("hello\n\n world", p), "hello world");
+        assert_eq!(apply_newline_policy("hello \n\nworld", p), "hello world");
+        assert_eq!(apply_newline_policy("\n\nhello\n\n", p), "hello");
+        assert_eq!(apply_newline_policy("a\r\nb", p), "a b");
+        assert_eq!(apply_newline_policy("plain text", p), "plain text");
+        assert_eq!(apply_newline_policy("\n\n", p), "");
+
+        assert_eq!(
+            apply_newline_policy("a\n\nb", NewlinePolicy::ShiftReturn),
+            "a\n\nb"
+        );
+        assert_eq!(
+            apply_newline_policy("a\n\nb", NewlinePolicy::PlainReturn),
+            "a\n\nb"
+        );
+
+        let term = PostProcessOptions {
+            bundle_id: Some("com.apple.Terminal".into()),
+            ..Default::default()
+        };
+        let notes = PostProcessOptions {
+            bundle_id: Some("com.apple.Notes".into()),
+            ..Default::default()
+        };
+        assert_eq!(finalize_transcript("ls\n\npwd", &term), "ls pwd");
+        assert_eq!(finalize_transcript("ls\n\npwd", &notes), "ls\n\npwd");
     }
 
     #[test]

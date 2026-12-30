@@ -17,7 +17,7 @@ use objc2_foundation::{NSArray, NSData, NSString};
 
 use crate::diag::UtteranceTrace;
 use crate::models_manifest::DEFAULT_PASTE_FALLBACK_CHARS;
-use crate::postprocess::is_chat_app;
+use crate::postprocess::{NewlinePolicy, apply_newline_policy, newline_policy};
 
 /// Marker UTI recognized by macOS clipboard managers to skip recording transient pasteboard writes.
 pub const TRANSIENT_PASTEBOARD_TYPE: &str = "org.nspasteboard.TransientType";
@@ -69,6 +69,7 @@ const ELECTRON_OR_BROWSER_BUNDLE_IDS: &[&str] = &[
     "com.figma.desktop",
     "org.telegram.desktop",
     "desktop.whatsapp",
+    "org.tabby",
     "dev.tabby",
     "co.zeit.hyper",
     "com.spotify.client",
@@ -86,7 +87,7 @@ pub fn should_paste_fallback(append: &str, bundle_id: Option<&str>, threshold: u
     if threshold == 0 || append.is_empty() {
         return false;
     }
-    if append.contains('\n') && is_chat_app(bundle_id) {
+    if append.contains('\n') && newline_policy(bundle_id) != NewlinePolicy::PlainReturn {
         return false;
     }
     append.chars().count() >= threshold
@@ -719,6 +720,12 @@ where
 
 trait TypeBackend: 'static {
     fn frontmost_pid(&self) -> Option<i32>;
+    fn frontmost_app(&self) -> Option<ActiveApp> {
+        self.frontmost_pid().map(|pid| ActiveApp {
+            pid,
+            bundle_id: None,
+        })
+    }
     fn post_backspace(&mut self) -> Result<(), ()>;
     fn post_char(&mut self, ch: char) -> Result<(), ()>;
     fn post_paste(
@@ -760,6 +767,10 @@ impl<F: Fn(u64, bool) + 'static> RealTypeBackend<F> {
 impl<F: Fn(u64, bool) + 'static> TypeBackend for RealTypeBackend<F> {
     fn frontmost_pid(&self) -> Option<i32> {
         capture_frontmost_app().map(|a| a.pid)
+    }
+
+    fn frontmost_app(&self) -> Option<ActiveApp> {
+        capture_frontmost_app()
     }
 
     fn post_backspace(&mut self) -> Result<(), ()> {
@@ -837,7 +848,8 @@ enum TypeJob {
         session_id: u64,
         backspaces: usize,
         append: String,
-        expected_pid: Option<i32>,
+        expected_app: Option<ActiveApp>,
+        effective_policy: NewlinePolicy,
         shift_return: bool,
         slow_app: bool,
         use_paste: bool,
@@ -845,7 +857,8 @@ enum TypeJob {
     },
     Enter {
         session_id: u64,
-        expected_pid: Option<i32>,
+        expected_app: Option<ActiveApp>,
+        effective_policy: NewlinePolicy,
     },
     Shutdown,
 }
@@ -909,12 +922,14 @@ impl TypeWorker {
                             session_id,
                             backspaces,
                             append,
-                            expected_pid,
+                            expected_app,
+                            effective_policy,
                             shift_return,
                             slow_app,
                             use_paste,
                             paste_keycode,
                         } => {
+                            let expected_pid = expected_app.as_ref().map(|a| a.pid);
                             let mut remaining = append.chars().count();
                             if aborted_session == Some(session_id) {
                                 sub_pending(&pending_bg, remaining);
@@ -923,7 +938,7 @@ impl TypeWorker {
 
                             let mut lost_focus = false;
                             for _ in 0..backspaces {
-                                if !pid_matches(&backend, expected_pid) {
+                                if !target_matches(&backend, expected_app.as_ref(), effective_policy) {
                                     abort_session(
                                         &mut backend,
                                         &mut aborted_session,
@@ -948,7 +963,7 @@ impl TypeWorker {
                             }
 
                             if use_paste && !append.is_empty() {
-                                if !pid_matches(&backend, expected_pid) {
+                                if !target_matches(&backend, expected_app.as_ref(), effective_policy) {
                                     abort_session(
                                         &mut backend,
                                         &mut aborted_session,
@@ -989,7 +1004,7 @@ impl TypeWorker {
                             }
 
                             for ch in append.chars() {
-                                if !pid_matches(&backend, expected_pid) {
+                                if !target_matches(&backend, expected_app.as_ref(), effective_policy) {
                                     abort_session(
                                         &mut backend,
                                         &mut aborted_session,
@@ -1015,12 +1030,13 @@ impl TypeWorker {
                         }
                         TypeJob::Enter {
                             session_id,
-                            expected_pid,
+                            expected_app,
+                            effective_policy,
                         } => {
                             if aborted_session == Some(session_id) {
                                 continue;
                             }
-                            if !pid_matches(&backend, expected_pid) {
+                            if !target_matches(&backend, expected_app.as_ref(), effective_policy) {
                                 abort_session(
                                     &mut backend,
                                     &mut aborted_session,
@@ -1030,7 +1046,7 @@ impl TypeWorker {
                                 continue;
                             }
                             backend.sleep(Duration::from_millis(35));
-                            if !pid_matches(&backend, expected_pid) {
+                            if !target_matches(&backend, expected_app.as_ref(), effective_policy) {
                                 abort_session(
                                     &mut backend,
                                     &mut aborted_session,
@@ -1088,7 +1104,9 @@ impl TypeWorker {
             return;
         }
         let bundle_id = expected_app.as_ref().and_then(|a| a.bundle_id.as_deref());
-        let shift_return = is_chat_app(bundle_id);
+        let policy = newline_policy(bundle_id);
+        let append = apply_newline_policy(&append, policy);
+        let shift_return = policy == NewlinePolicy::ShiftReturn;
         let slow_app = is_electron_or_browser(bundle_id);
         let threshold = self.paste_fallback_chars.load(Ordering::Relaxed);
         let use_paste = is_final && should_paste_fallback(&append, bundle_id, threshold);
@@ -1107,7 +1125,8 @@ impl TypeWorker {
             session_id,
             backspaces,
             append,
-            expected_pid: expected_app.map(|a| a.pid),
+            expected_app,
+            effective_policy: policy,
             shift_return,
             slow_app,
             use_paste,
@@ -1116,9 +1135,12 @@ impl TypeWorker {
     }
 
     pub fn enqueue_enter(&self, session_id: u64, expected_app: Option<ActiveApp>) {
+        let effective_policy =
+            newline_policy(expected_app.as_ref().and_then(|a| a.bundle_id.as_deref()));
         let _ = self.tx.send(TypeJob::Enter {
             session_id,
-            expected_pid: expected_app.map(|a| a.pid),
+            expected_app,
+            effective_policy,
         });
     }
 
@@ -1139,12 +1161,54 @@ impl Drop for TypeWorker {
     }
 }
 
-fn pid_matches_fn(frontmost_pid: &impl Fn() -> Option<i32>, expected_pid: Option<i32>) -> bool {
-    expected_pid.is_none_or(|exp| frontmost_pid() == Some(exp))
+fn policy_strictness(policy: NewlinePolicy) -> u8 {
+    match policy {
+        NewlinePolicy::PlainReturn => 0,
+        NewlinePolicy::ShiftReturn => 1,
+        NewlinePolicy::ReplaceWithSpace => 2,
+    }
 }
 
-fn pid_matches(backend: &impl TypeBackend, expected_pid: Option<i32>) -> bool {
-    expected_pid.is_none_or(|exp| backend.frontmost_pid() == Some(exp))
+/// Returns `true` when injection must abort because the focused app no longer matches
+/// `expected` (PID or bundle ID mismatch, or unknown target now focused on a stricter policy).
+fn should_abort_for_target_change(
+    expected: Option<&ActiveApp>,
+    current: Option<&ActiveApp>,
+    effective_policy: NewlinePolicy,
+) -> bool {
+    match (expected, current) {
+        (Some(exp), Some(cur)) => {
+            if cur.pid != exp.pid {
+                return true;
+            }
+            if let Some(cur_bundle) = cur.bundle_id.as_deref() {
+                !exp.bundle_id
+                    .as_deref()
+                    .is_some_and(|exp_bundle| cur_bundle.eq_ignore_ascii_case(exp_bundle))
+            } else {
+                false
+            }
+        }
+        (Some(_), None) => true,
+        (None, Some(cur)) => {
+            let cur_policy = newline_policy(cur.bundle_id.as_deref());
+            policy_strictness(cur_policy) > policy_strictness(effective_policy)
+        }
+        (None, None) => false,
+    }
+}
+
+fn target_matches(
+    backend: &impl TypeBackend,
+    expected: Option<&ActiveApp>,
+    effective_policy: NewlinePolicy,
+) -> bool {
+    let current = backend.frontmost_app();
+    !should_abort_for_target_change(expected, current.as_ref(), effective_policy)
+}
+
+fn pid_matches_fn(frontmost_pid: &impl Fn() -> Option<i32>, expected_pid: Option<i32>) -> bool {
+    expected_pid.is_none_or(|exp| frontmost_pid() == Some(exp))
 }
 
 fn saturating_sub_atomic(atomic: &AtomicUsize, count: usize) -> usize {
@@ -1242,6 +1306,52 @@ fn post_backspaces(count: usize) -> Result<(), ()> {
 /// Type `text` directly into the focused text input box using Unicode `CGEvent`s,
 /// without touching the user's clipboard.
 ///
+/// Split normalized text into Unicode runs and newline key events according to `policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextSegment<'a> {
+    Unicode(&'a str),
+    Newline { shift: bool },
+}
+
+fn split_text_for_newline_policy(text: &str, policy: NewlinePolicy) -> Vec<TextSegment<'_>> {
+    if policy == NewlinePolicy::PlainReturn || !text.contains('\n') {
+        return if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![TextSegment::Unicode(text)]
+        };
+    }
+    let shift = policy == NewlinePolicy::ShiftReturn;
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find('\n') {
+        if pos > 0 {
+            out.push(TextSegment::Unicode(&rest[..pos]));
+        }
+        out.push(TextSegment::Newline { shift });
+        rest = &rest[pos + 1..];
+    }
+    if !rest.is_empty() {
+        out.push(TextSegment::Unicode(rest));
+    }
+    out
+}
+
+fn post_text_with_newline_policy(text: &str, policy: NewlinePolicy) -> Result<(), ()> {
+    for seg in split_text_for_newline_policy(text, policy) {
+        match seg {
+            TextSegment::Unicode(s) => post_unicode_text(s)?,
+            TextSegment::Newline { shift } => {
+                if !post_return_key(shift) {
+                    return Err(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Type finalized `text` directly as Unicode `CGEvent`s into the currently focused field.
 /// Clears modifier flags on each synthetic event so a held Right Option key never
 /// mangles typed letters into Option-key symbols.
 pub fn type_text_inline(text: &str, expected_app: Option<&ActiveApp>) -> InjectOutcome {
@@ -1249,16 +1359,20 @@ pub fn type_text_inline(text: &str, expected_app: Option<&ActiveApp>) -> InjectO
         return InjectOutcome::Empty;
     }
 
-    if let Some(expected) = expected_app {
-        let current = capture_frontmost_app();
-        if current.map(|a| a.pid) != Some(expected.pid) {
-            copy_to_clipboard(text);
-            return InjectOutcome::CopiedFallback;
-        }
+    let bundle_id = expected_app.as_ref().and_then(|a| a.bundle_id.as_deref());
+    let policy = newline_policy(bundle_id);
+    let text = apply_newline_policy(text, policy);
+    if text.is_empty() {
+        return InjectOutcome::Empty;
     }
 
-    if post_unicode_text(text).is_err() {
-        copy_to_clipboard(text);
+    if should_abort_for_target_change(expected_app, capture_frontmost_app().as_ref(), policy) {
+        copy_to_clipboard(&text);
+        return InjectOutcome::CopiedFallback;
+    }
+
+    if post_text_with_newline_policy(&text, policy).is_err() {
+        copy_to_clipboard(&text);
         return InjectOutcome::CopiedError;
     }
 
@@ -1330,15 +1444,25 @@ pub fn inject_text(text: &str, expected_app: Option<&ActiveApp>) -> InjectOutcom
         return InjectOutcome::Empty;
     }
 
+    let bundle_id = expected_app.as_ref().and_then(|a| a.bundle_id.as_deref());
+    let policy = newline_policy(bundle_id);
+    let text = apply_newline_policy(text, policy);
+    if text.is_empty() {
+        return InjectOutcome::Empty;
+    }
+    if policy == NewlinePolicy::ShiftReturn && text.contains('\n') {
+        return type_text_inline(&text, expected_app);
+    }
+
     let expected_pid = expected_app.map(|a| a.pid);
-    if !pid_matches_fn(&|| capture_frontmost_app().map(|a| a.pid), expected_pid) {
-        copy_to_clipboard(text);
+    if should_abort_for_target_change(expected_app, capture_frontmost_app().as_ref(), policy) {
+        copy_to_clipboard(&text);
         return InjectOutcome::CopiedFallback;
     }
 
     match execute_paste_sequence(
         global_paste_restore(),
-        text,
+        &text,
         current_paste_keycode(),
         expected_pid,
         PasteHooks {
@@ -2139,14 +2263,157 @@ mod tests {
             0
         ));
         // Chat apps with newlines type char-by-char to preserve Shift+Return.
-        assert!(!should_paste_fallback(
-            &format!("{}\n{}", "a".repeat(60), "b".repeat(60)),
+        let long_with_nl = format!("{}\n{}", "a".repeat(60), "b".repeat(60));
+        for bundle in [
             Some("com.tinyspeck.slackmacgap"),
+            Some("com.google.Chrome"),
+            Some("com.example.unknown"),
+            Some("com.apple.Terminal"),
+            Some("com.jetbrains.intellij"),
+            None,
+        ] {
+            assert!(
+                !should_paste_fallback(&long_with_nl, bundle, 120),
+                "expected no raw paste fallback for {bundle:?} with newline"
+            );
+        }
+        assert!(should_paste_fallback(
+            &long_with_nl,
+            Some("com.apple.TextEdit"),
             120
         ));
 
         assert_eq!(char_delay_for_app(0, false), Duration::from_millis(16));
         assert_eq!(char_delay_for_app(0, true), Duration::from_millis(22));
+    }
+
+    #[test]
+    fn type_worker_and_inline_segments_enforce_newline_policy_everywhere() {
+        let pid = Arc::new(AtomicI32::new(10));
+        let ops = Arc::new(Mutex::new(RecordedOps::default()));
+        let worker = TypeWorker::spawn_with_backend(FakeBackend {
+            pid,
+            switch_after_chars: None,
+            switch_after_backspaces: None,
+            ops: Arc::clone(&ops),
+        });
+        worker.set_paste_fallback_chars(10);
+        // Terminal & IDE: replaced with space, never emits Return (even past paste threshold).
+        for bundle in ["com.apple.Terminal", "com.jetbrains.intellij"] {
+            worker.enqueue_diff_traced(
+                1,
+                0,
+                "echo\n\nhello".into(),
+                Some(ActiveApp {
+                    pid: 10,
+                    bundle_id: Some(bundle.into()),
+                }),
+                true,
+                None,
+            );
+        }
+        // Browser, unlisted app, and None: Shift+Return, never plain Return.
+        for bundle in [
+            Some("com.google.Chrome".into()),
+            Some("com.example.unknown".into()),
+            None,
+        ] {
+            worker.enqueue_diff_traced(
+                1,
+                0,
+                "x\ny".into(),
+                Some(ActiveApp {
+                    pid: 10,
+                    bundle_id: bundle,
+                }),
+                true,
+                None,
+            );
+        }
+        // Explicit native editor: PlainReturn allowed.
+        worker.enqueue_diff_traced(
+            1,
+            0,
+            "m\nn".into(),
+            Some(ActiveApp {
+                pid: 10,
+                bundle_id: Some("com.apple.TextEdit".into()),
+            }),
+            true,
+            None,
+        );
+        worker.shutdown();
+
+        let ops = ops.lock().unwrap();
+        // Both terminal and IDE paste normalized text without any raw newlines.
+        let pasted: Vec<&str> = ops
+            .trace
+            .iter()
+            .filter_map(|t| t.strip_prefix("paste:"))
+            .collect();
+        assert_eq!(pasted, vec!["echo hello", "echo hello"]);
+        assert_eq!(ops.newlines, vec![true, true, true, false]);
+
+        assert_eq!(
+            split_text_for_newline_policy("a\nb", NewlinePolicy::ShiftReturn),
+            vec![
+                TextSegment::Unicode("a"),
+                TextSegment::Newline { shift: true },
+                TextSegment::Unicode("b"),
+            ]
+        );
+        assert_eq!(
+            split_text_for_newline_policy("a\nb", NewlinePolicy::PlainReturn),
+            vec![TextSegment::Unicode("a\nb")]
+        );
+    }
+
+    #[test]
+    fn target_change_aborts_on_pid_bundle_or_stricter_policy_mismatch() {
+        let notes = ActiveApp {
+            pid: 10,
+            bundle_id: Some("com.apple.Notes".into()),
+        };
+        let term_same_pid = ActiveApp {
+            pid: 10,
+            bundle_id: Some("com.apple.Terminal".into()),
+        };
+        let notes_other_pid = ActiveApp {
+            pid: 11,
+            bundle_id: Some("com.apple.Notes".into()),
+        };
+        let chrome = ActiveApp {
+            pid: 12,
+            bundle_id: Some("com.google.Chrome".into()),
+        };
+
+        assert!(!should_abort_for_target_change(
+            Some(&notes),
+            Some(&notes),
+            NewlinePolicy::PlainReturn
+        ));
+        assert!(should_abort_for_target_change(
+            Some(&notes),
+            Some(&notes_other_pid),
+            NewlinePolicy::PlainReturn
+        ));
+        // PID reuse / bundle change aborts (including stricter policy target).
+        assert!(should_abort_for_target_change(
+            Some(&notes),
+            Some(&term_same_pid),
+            NewlinePolicy::PlainReturn
+        ));
+        // Unknown start target aborts when frontmost app has a stricter policy than ShiftReturn.
+        assert!(should_abort_for_target_change(
+            None,
+            Some(&term_same_pid),
+            NewlinePolicy::ShiftReturn
+        ));
+        assert!(!should_abort_for_target_change(
+            None,
+            Some(&chrome),
+            NewlinePolicy::ShiftReturn
+        ));
     }
 
     #[test]
