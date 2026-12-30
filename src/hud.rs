@@ -63,7 +63,11 @@ fn debug_save_clips_dir() -> Option<PathBuf> {
 }
 
 #[cfg(debug_assertions)]
-fn write_wav_pcm16(path: &std::path::Path, samples: &[i16], sample_rate: u32) -> std::io::Result<()> {
+fn write_wav_pcm16(
+    path: &std::path::Path,
+    samples: &[i16],
+    sample_rate: u32,
+) -> std::io::Result<()> {
     use std::io::Write;
     let data_len = (samples.len() as u32)
         .checked_mul(2)
@@ -1755,11 +1759,13 @@ impl AppState {
             unsafe {
                 item.setTarget(Some(&*self.handler));
             }
-            item.setState(if self.config.input_device_id.as_deref() == Some(dev.id.as_str()) {
-                NSControlStateValueOn
-            } else {
-                NSControlStateValueOff
-            });
+            item.setState(
+                if self.config.input_device_id.as_deref() == Some(dev.id.as_str()) {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                },
+            );
             submenu.addItem(&item);
         }
     }
@@ -2508,15 +2514,15 @@ impl AppState {
         let mic_start = Instant::now();
         let (capture, mut cons) =
             match AudioCapture::start_with_device(self.config.input_device_id.as_deref()) {
-            Ok(pair) => pair,
-            Err(err) => {
-                eprintln!("[hush-audio] failed to start mic: {err}");
-                if let Some(hk) = &self.hotkey {
-                    hk.reset_state();
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("[hush-audio] failed to start mic: {err}");
+                    if let Some(hk) = &self.hotkey {
+                        hk.reset_state();
+                    }
+                    return;
                 }
-                return;
-            }
-        };
+            };
         let mic_done = Instant::now();
 
         let expected_app = capture_frontmost_app();

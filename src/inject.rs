@@ -459,7 +459,8 @@ unsafe fn caret_context_for_element(element: CFTypeRef) -> CaretContext {
         let cf_text = CFString::wrap_under_create_rule(value_val.cast());
         let text = cf_text.to_string();
         let needs_space = should_prepend_leading_space(&text, range.location);
-        let text_before = slice_before_utf16_caret(&text, range.location, MAX_CONTINUATION_SUFFIX_CHARS);
+        let text_before =
+            slice_before_utf16_caret(&text, range.location, MAX_CONTINUATION_SUFFIX_CHARS);
         CaretContext {
             needs_leading_space: needs_space,
             caret_utf16_pos: Some(range.location),
@@ -469,7 +470,11 @@ unsafe fn caret_context_for_element(element: CFTypeRef) -> CaretContext {
     }
 }
 
-fn slice_before_utf16_caret(value: &str, caret_utf16_pos: isize, max_chars: usize) -> Option<String> {
+fn slice_before_utf16_caret(
+    value: &str,
+    caret_utf16_pos: isize,
+    max_chars: usize,
+) -> Option<String> {
     if caret_utf16_pos < 0 {
         return None;
     }
@@ -1137,7 +1142,11 @@ impl TypeWorker {
 
                             let mut lost_focus = false;
                             for _ in 0..backspaces {
-                                if !target_matches(&backend, expected_app.as_ref(), effective_policy) {
+                                if !target_matches(
+                                    &backend,
+                                    expected_app.as_ref(),
+                                    effective_policy,
+                                ) {
                                     abort_session(
                                         &mut backend,
                                         &mut aborted_session,
@@ -1162,7 +1171,11 @@ impl TypeWorker {
                             }
 
                             if use_paste && !append.is_empty() {
-                                if !target_matches(&backend, expected_app.as_ref(), effective_policy) {
+                                if !target_matches(
+                                    &backend,
+                                    expected_app.as_ref(),
+                                    effective_policy,
+                                ) {
                                     abort_session(
                                         &mut backend,
                                         &mut aborted_session,
@@ -1203,7 +1216,11 @@ impl TypeWorker {
                             }
 
                             for ch in append.chars() {
-                                if !target_matches(&backend, expected_app.as_ref(), effective_policy) {
+                                if !target_matches(
+                                    &backend,
+                                    expected_app.as_ref(),
+                                    effective_policy,
+                                ) {
                                     abort_session(
                                         &mut backend,
                                         &mut aborted_session,

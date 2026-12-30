@@ -751,8 +751,14 @@ impl PostProcessor {
         for idx in matches.iter() {
             let rule = &self.regex_rules[idx];
             if !leading_is_replacement
-                && let Some(first_idx) = current.char_indices().find(|&(_, c)| !c.is_whitespace()).map(|(i, _)| i)
-                && rule.regex.find_iter(&current).any(|m| m.start() <= first_idx && m.end() > first_idx)
+                && let Some(first_idx) = current
+                    .char_indices()
+                    .find(|&(_, c)| !c.is_whitespace())
+                    .map(|(i, _)| i)
+                && rule
+                    .regex
+                    .find_iter(&current)
+                    .any(|m| m.start() <= first_idx && m.end() > first_idx)
             {
                 leading_is_replacement = true;
             }

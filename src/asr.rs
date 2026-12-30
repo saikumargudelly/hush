@@ -798,7 +798,12 @@ fn apply_final_events_with_policy(
 #[cfg(test)]
 fn apply_final_events(committed_raw: &mut String, events: &[Event]) {
     let mut pending = false;
-    apply_final_events_with_policy(committed_raw, &mut pending, events, NewlinePolicy::PlainReturn);
+    apply_final_events_with_policy(
+        committed_raw,
+        &mut pending,
+        events,
+        NewlinePolicy::PlainReturn,
+    );
 }
 
 /// Count `chunk_len` samples against `max_samples`. Returns `(accepted_len, hit_cap)`,

@@ -170,9 +170,7 @@ fn query_coreaudio_transport(device_id: &str) -> Option<MicTransport> {
         ) -> i32;
     }
 
-    let uid = device_id
-        .strip_prefix("coreaudio:")
-        .unwrap_or(device_id);
+    let uid = device_id.strip_prefix("coreaudio:").unwrap_or(device_id);
     if uid.is_empty() {
         return None;
     }
@@ -226,8 +224,9 @@ fn query_coreaudio_transport(device_id: &str) -> Option<MicTransport> {
         return None;
     }
     Some(match transport {
-        K_AUDIO_DEVICE_TRANSPORT_TYPE_BLUETOOTH
-        | K_AUDIO_DEVICE_TRANSPORT_TYPE_BLUETOOTH_LE => MicTransport::Bluetooth,
+        K_AUDIO_DEVICE_TRANSPORT_TYPE_BLUETOOTH | K_AUDIO_DEVICE_TRANSPORT_TYPE_BLUETOOTH_LE => {
+            MicTransport::Bluetooth
+        }
         K_AUDIO_DEVICE_TRANSPORT_TYPE_BUILT_IN => MicTransport::BuiltIn,
         _ => MicTransport::Other,
     })
@@ -245,7 +244,8 @@ fn describe_device(device: &cpal::Device) -> Option<InputDeviceInfo> {
     let usable = device
         .default_input_config()
         .is_ok_and(|cfg| cfg.channels() > 0 && cfg.sample_rate() > 0);
-    let transport = query_coreaudio_transport(&id).unwrap_or_else(|| classify_transport_from_name(&name));
+    let transport =
+        query_coreaudio_transport(&id).unwrap_or_else(|| classify_transport_from_name(&name));
     Some(InputDeviceInfo {
         id,
         name,
@@ -681,8 +681,18 @@ mod tests {
     #[test]
     fn select_input_device_avoids_bt_default_when_builtin_is_usable() {
         let devs = vec![
-            mic("coreaudio:bt-1", "AirPods Pro", MicTransport::Bluetooth, true),
-            mic("coreaudio:bi-1", "MacBook Air Mic", MicTransport::BuiltIn, true),
+            mic(
+                "coreaudio:bt-1",
+                "AirPods Pro",
+                MicTransport::Bluetooth,
+                true,
+            ),
+            mic(
+                "coreaudio:bi-1",
+                "MacBook Air Mic",
+                MicTransport::BuiltIn,
+                true,
+            ),
         ];
         let sel = select_input_device(&devs, None, Some("coreaudio:bt-1")).unwrap();
         assert_eq!(sel.id, "coreaudio:bi-1");
@@ -694,8 +704,18 @@ mod tests {
     fn select_input_device_falls_back_to_bt_default_in_lid_closed_mode() {
         // Lid closed: no usable built-in mic available; must fall back to Bluetooth default.
         let devs = vec![
-            mic("coreaudio:bt-1", "AirPods Pro", MicTransport::Bluetooth, true),
-            mic("coreaudio:bi-1", "MacBook Air Mic", MicTransport::BuiltIn, false),
+            mic(
+                "coreaudio:bt-1",
+                "AirPods Pro",
+                MicTransport::Bluetooth,
+                true,
+            ),
+            mic(
+                "coreaudio:bi-1",
+                "MacBook Air Mic",
+                MicTransport::BuiltIn,
+                false,
+            ),
         ];
         let sel = select_input_device(&devs, None, Some("coreaudio:bt-1")).unwrap();
         assert_eq!(sel.id, "coreaudio:bt-1");
@@ -705,8 +725,18 @@ mod tests {
     #[test]
     fn select_input_device_honors_explicit_bt_and_recovers_from_unplugged_id() {
         let devs = vec![
-            mic("coreaudio:bt-1", "AirPods Pro", MicTransport::Bluetooth, true),
-            mic("coreaudio:bi-1", "MacBook Air Mic", MicTransport::BuiltIn, true),
+            mic(
+                "coreaudio:bt-1",
+                "AirPods Pro",
+                MicTransport::Bluetooth,
+                true,
+            ),
+            mic(
+                "coreaudio:bi-1",
+                "MacBook Air Mic",
+                MicTransport::BuiltIn,
+                true,
+            ),
         ];
         let explicit_bt =
             select_input_device(&devs, Some("coreaudio:bt-1"), Some("coreaudio:bi-1")).unwrap();
@@ -723,9 +753,19 @@ mod tests {
     #[test]
     fn select_input_device_keeps_non_bt_default_and_prefers_builtin_when_no_default() {
         let devs = vec![
-            mic("coreaudio:bt-1", "AirPods Pro", MicTransport::Bluetooth, true),
+            mic(
+                "coreaudio:bt-1",
+                "AirPods Pro",
+                MicTransport::Bluetooth,
+                true,
+            ),
             mic("coreaudio:usb-1", "USB Mic", MicTransport::Other, true),
-            mic("coreaudio:bi-1", "MacBook Air Mic", MicTransport::BuiltIn, true),
+            mic(
+                "coreaudio:bi-1",
+                "MacBook Air Mic",
+                MicTransport::BuiltIn,
+                true,
+            ),
         ];
         let usb = select_input_device(&devs, None, Some("coreaudio:usb-1")).unwrap();
         assert_eq!(usb.id, "coreaudio:usb-1");

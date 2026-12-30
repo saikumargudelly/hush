@@ -224,7 +224,10 @@ fn parse_wav_f32(bytes: &[u8], label: &str) -> Result<Vec<f32>, String> {
         match chunk_id {
             b"fmt " => {
                 if payload.len() < 16 {
-                    return Err(format!("{label}: fmt chunk too short ({} bytes)", payload.len()));
+                    return Err(format!(
+                        "{label}: fmt chunk too short ({} bytes)",
+                        payload.len()
+                    ));
                 }
                 fmt = Some(WavFormat {
                     audio_format: u16::from_le_bytes([payload[0], payload[1]]),
@@ -576,7 +579,10 @@ fn run_manifest(
             continue;
         }
         if case.lang.trim().is_empty() || case.lang.contains(',') {
-            return Err(format!("Invalid language '{}' for {}", case.lang, case.audio));
+            return Err(format!(
+                "Invalid language '{}' for {}",
+                case.lang, case.audio
+            ));
         }
         let audio_path = Path::new(&case.audio);
         let resolved = if audio_path.is_absolute() {
@@ -795,8 +801,7 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     });
-    let (transcript, stop_phase_ms, total_wall_ms) =
-        run_single(&models, mode, lang, &pcm, 0, true);
+    let (transcript, stop_phase_ms, total_wall_ms) = run_single(&models, mode, lang, &pcm, 0, true);
     println!("stop_phase_ms={stop_phase_ms:.2}");
     println!("total_wall_ms={total_wall_ms:.2}");
     println!("transcript={transcript}");
@@ -806,7 +811,12 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn build_wav(audio_format: u16, bits: u16, extra_chunks: &[(&[u8; 4], &[u8])], data: &[u8]) -> Vec<u8> {
+    fn build_wav(
+        audio_format: u16,
+        bits: u16,
+        extra_chunks: &[(&[u8; 4], &[u8])],
+        data: &[u8],
+    ) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(b"WAVE");
         for (id, payload) in extra_chunks {
