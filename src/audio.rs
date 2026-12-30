@@ -25,15 +25,309 @@ pub struct AudioCapture {
     input_channels: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicTransport {
+    BuiltIn,
+    Bluetooth,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputDeviceInfo {
+    /// Stable `cpal::DeviceId` string (`"coreaudio:<uid>"` on macOS).
+    pub id: String,
+    pub name: String,
+    pub transport: MicTransport,
+    /// True when the device exposes at least one valid input configuration
+    /// (e.g., `false` for an unavailable built-in mic in lid-closed clamshell mode).
+    pub usable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceSelection {
+    pub id: String,
+    pub avoided_bluetooth: bool,
+    pub fell_back_from_missing: bool,
+}
+
+/// Pure input-device selection rule:
+/// - Explicit `saved_id` always wins when present and usable (even if Bluetooth).
+/// - Missing/unusable `saved_id` falls back to Auto.
+/// - Auto avoids a Bluetooth default by preferring a usable built-in mic, falling back
+///   to the Bluetooth default when no built-in mic is usable (e.g., lid-closed mode).
+pub fn select_input_device(
+    devices: &[InputDeviceInfo],
+    saved_id: Option<&str>,
+    default_id: Option<&str>,
+) -> Option<DeviceSelection> {
+    let mut fell_back_from_missing = false;
+    if let Some(sid) = saved_id.filter(|s| !s.is_empty()) {
+        if devices.iter().any(|d| d.id == sid && d.usable) {
+            return Some(DeviceSelection {
+                id: sid.to_string(),
+                avoided_bluetooth: false,
+                fell_back_from_missing: false,
+            });
+        }
+        fell_back_from_missing = true;
+    }
+
+    let default = default_id.and_then(|id| devices.iter().find(|d| d.id == id && d.usable));
+    if let Some(def) = default {
+        if def.transport == MicTransport::Bluetooth
+            && let Some(builtin) = devices
+                .iter()
+                .find(|d| d.transport == MicTransport::BuiltIn && d.usable)
+        {
+            return Some(DeviceSelection {
+                id: builtin.id.clone(),
+                avoided_bluetooth: true,
+                fell_back_from_missing,
+            });
+        }
+        return Some(DeviceSelection {
+            id: def.id.clone(),
+            avoided_bluetooth: false,
+            fell_back_from_missing,
+        });
+    }
+
+    devices
+        .iter()
+        .find(|d| d.transport == MicTransport::BuiltIn && d.usable)
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|d| d.transport != MicTransport::Bluetooth && d.usable)
+        })
+        .or_else(|| devices.iter().find(|d| d.usable))
+        .map(|d| DeviceSelection {
+            id: d.id.clone(),
+            avoided_bluetooth: false,
+            fell_back_from_missing,
+        })
+}
+
+fn classify_transport_from_name(name: &str) -> MicTransport {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("airpods")
+        || lower.contains("bluetooth")
+        || lower.contains("beats")
+        || lower.contains("buds")
+        || lower.contains("headset")
+        || lower.contains("headphones")
+    {
+        MicTransport::Bluetooth
+    } else if lower.contains("macbook") || lower.contains("built-in") || lower.contains("internal")
+    {
+        MicTransport::BuiltIn
+    } else {
+        MicTransport::Other
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_coreaudio_transport(device_id: &str) -> Option<MicTransport> {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr;
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    #[repr(C)]
+    struct AudioValueTranslation {
+        input_data: *const c_void,
+        input_data_size: u32,
+        output_data: *mut c_void,
+        output_data_size: u32,
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_AUDIO_HARDWARE_PROPERTY_TRANSLATE_UID_TO_DEVICE: u32 = u32::from_be_bytes(*b"uidd");
+    const K_AUDIO_DEVICE_PROPERTY_TRANSPORT_TYPE: u32 = u32::from_be_bytes(*b"tran");
+    const K_AUDIO_DEVICE_TRANSPORT_TYPE_BUILT_IN: u32 = u32::from_be_bytes(*b"bltn");
+    const K_AUDIO_DEVICE_TRANSPORT_TYPE_BLUETOOTH: u32 = u32::from_be_bytes(*b"blue");
+    const K_AUDIO_DEVICE_TRANSPORT_TYPE_BLUETOOTH_LE: u32 = u32::from_be_bytes(*b"blea");
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioObjectGetPropertyData(
+            object_id: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_data_size: u32,
+            qualifier_data: *const c_void,
+            data_size: *mut u32,
+            data: *mut c_void,
+        ) -> i32;
+    }
+
+    let uid = device_id
+        .strip_prefix("coreaudio:")
+        .unwrap_or(device_id);
+    if uid.is_empty() {
+        return None;
+    }
+    let cf_uid = CFString::new(uid);
+    let cf_ref = cf_uid.as_concrete_TypeRef();
+    let mut audio_obj_id: u32 = 0;
+    let mut translation = AudioValueTranslation {
+        input_data: std::ptr::from_ref(&cf_ref).cast::<c_void>(),
+        input_data_size: size_of::<*const c_void>() as u32,
+        output_data: (&mut audio_obj_id as *mut u32).cast::<c_void>(),
+        output_data_size: size_of::<u32>() as u32,
+    };
+    let translate_addr = AudioObjectPropertyAddress {
+        selector: K_AUDIO_HARDWARE_PROPERTY_TRANSLATE_UID_TO_DEVICE,
+        scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let mut size = size_of::<AudioValueTranslation>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &translate_addr,
+            0,
+            ptr::null(),
+            &mut size,
+            (&mut translation as *mut AudioValueTranslation).cast::<c_void>(),
+        )
+    };
+    if status != 0 || audio_obj_id == 0 {
+        return None;
+    }
+
+    let transport_addr = AudioObjectPropertyAddress {
+        selector: K_AUDIO_DEVICE_PROPERTY_TRANSPORT_TYPE,
+        scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let mut transport: u32 = 0;
+    let mut t_size = size_of::<u32>() as u32;
+    let t_status = unsafe {
+        AudioObjectGetPropertyData(
+            audio_obj_id,
+            &transport_addr,
+            0,
+            ptr::null(),
+            &mut t_size,
+            (&mut transport as *mut u32).cast::<c_void>(),
+        )
+    };
+    if t_status != 0 {
+        return None;
+    }
+    Some(match transport {
+        K_AUDIO_DEVICE_TRANSPORT_TYPE_BLUETOOTH
+        | K_AUDIO_DEVICE_TRANSPORT_TYPE_BLUETOOTH_LE => MicTransport::Bluetooth,
+        K_AUDIO_DEVICE_TRANSPORT_TYPE_BUILT_IN => MicTransport::BuiltIn,
+        _ => MicTransport::Other,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_coreaudio_transport(_device_id: &str) -> Option<MicTransport> {
+    None
+}
+
+fn describe_device(device: &cpal::Device) -> Option<InputDeviceInfo> {
+    let id = device.id().ok()?.to_string();
+    let desc = device.description().ok()?;
+    let name = desc.name().to_string();
+    let usable = device
+        .default_input_config()
+        .is_ok_and(|cfg| cfg.channels() > 0 && cfg.sample_rate() > 0);
+    let transport = query_coreaudio_transport(&id).unwrap_or_else(|| classify_transport_from_name(&name));
+    Some(InputDeviceInfo {
+        id,
+        name,
+        transport,
+        usable,
+    })
+}
+
+/// Enumerate available input devices lazily (called only on menu open or recording start).
+pub fn list_input_devices() -> (Vec<InputDeviceInfo>, Option<String>) {
+    let host = cpal::default_host();
+    let default_id = host
+        .default_input_device()
+        .and_then(|d| d.id().ok())
+        .map(|id| id.to_string());
+    let mut out = Vec::new();
+    if let Ok(devs) = host.input_devices() {
+        for dev in devs {
+            if let Some(info) = describe_device(&dev)
+                && info.usable
+            {
+                out.push(info);
+            }
+        }
+    }
+    (out, default_id)
+}
+
+pub fn resolve_active_mic(saved_id: Option<&str>) -> Option<(InputDeviceInfo, DeviceSelection)> {
+    let (devices, default_id) = list_input_devices();
+    let sel = select_input_device(&devices, saved_id, default_id.as_deref())?;
+    let info = devices.into_iter().find(|d| d.id == sel.id)?;
+    Some((info, sel))
+}
+
 impl AudioCapture {
-    /// Open the default input device and begin streaming 16 kHz mono `i16` PCM into
-    /// a lock-free ring buffer. Returns the capture handle (drop to close the mic)
-    /// and the consumer end of the ring buffer.
+    /// Open the default input device (using `Auto` selection with no saved override).
     pub fn start() -> Result<(Self, PcmConsumer), String> {
+        Self::start_with_device(None)
+    }
+
+    /// Open the preferred input device by stable `cpal::DeviceId` (or Auto with Bluetooth
+    /// avoidance when `None`), streaming 16 kHz mono `i16` PCM into a lock-free ring buffer.
+    pub fn start_with_device(saved_id: Option<&str>) -> Result<(Self, PcmConsumer), String> {
         let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or_else(|| "No default microphone input device found.".to_string())?;
+        let default_dev = host.default_input_device();
+        let default_id = default_dev
+            .as_ref()
+            .and_then(|d| d.id().ok())
+            .map(|id| id.to_string());
+
+        let mut infos = Vec::new();
+        let mut live_devices = Vec::new();
+        if let Ok(devs) = host.input_devices() {
+            for dev in devs {
+                if let Some(info) = describe_device(&dev) {
+                    infos.push(info);
+                    live_devices.push(dev);
+                }
+            }
+        }
+
+        let selected = select_input_device(&infos, saved_id, default_id.as_deref());
+        let device = selected
+            .as_ref()
+            .and_then(|sel| {
+                infos
+                    .iter()
+                    .position(|info| info.id == sel.id)
+                    .map(|idx| live_devices.swap_remove(idx))
+            })
+            .or(default_dev)
+            .ok_or_else(|| "No usable microphone input device found.".to_string())?;
+
+        if crate::diag::enabled()
+            && let Some(sel) = &selected
+        {
+            eprintln!(
+                "[hush-audio] selected={} avoided_bt={} fell_back_missing={}",
+                sel.id, sel.avoided_bluetooth, sel.fell_back_from_missing
+            );
+        }
 
         let rb = HeapRb::<i16>::new(RING_BUFFER_CAPACITY);
         let (prod, cons) = rb.split();
@@ -373,5 +667,71 @@ mod tests {
         );
         assert!((rms - 0.5).abs() < 0.02, "got rms={rms}");
         assert!(out.iter().all(|&s| (s - 16_383).abs() < 200));
+    }
+
+    fn mic(id: &str, name: &str, transport: MicTransport, usable: bool) -> InputDeviceInfo {
+        InputDeviceInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            transport,
+            usable,
+        }
+    }
+
+    #[test]
+    fn select_input_device_avoids_bt_default_when_builtin_is_usable() {
+        let devs = vec![
+            mic("coreaudio:bt-1", "AirPods Pro", MicTransport::Bluetooth, true),
+            mic("coreaudio:bi-1", "MacBook Air Mic", MicTransport::BuiltIn, true),
+        ];
+        let sel = select_input_device(&devs, None, Some("coreaudio:bt-1")).unwrap();
+        assert_eq!(sel.id, "coreaudio:bi-1");
+        assert!(sel.avoided_bluetooth);
+        assert!(!sel.fell_back_from_missing);
+    }
+
+    #[test]
+    fn select_input_device_falls_back_to_bt_default_in_lid_closed_mode() {
+        // Lid closed: no usable built-in mic available; must fall back to Bluetooth default.
+        let devs = vec![
+            mic("coreaudio:bt-1", "AirPods Pro", MicTransport::Bluetooth, true),
+            mic("coreaudio:bi-1", "MacBook Air Mic", MicTransport::BuiltIn, false),
+        ];
+        let sel = select_input_device(&devs, None, Some("coreaudio:bt-1")).unwrap();
+        assert_eq!(sel.id, "coreaudio:bt-1");
+        assert!(!sel.avoided_bluetooth);
+    }
+
+    #[test]
+    fn select_input_device_honors_explicit_bt_and_recovers_from_unplugged_id() {
+        let devs = vec![
+            mic("coreaudio:bt-1", "AirPods Pro", MicTransport::Bluetooth, true),
+            mic("coreaudio:bi-1", "MacBook Air Mic", MicTransport::BuiltIn, true),
+        ];
+        let explicit_bt =
+            select_input_device(&devs, Some("coreaudio:bt-1"), Some("coreaudio:bi-1")).unwrap();
+        assert_eq!(explicit_bt.id, "coreaudio:bt-1");
+        assert!(!explicit_bt.avoided_bluetooth);
+        assert!(!explicit_bt.fell_back_from_missing);
+
+        let missing =
+            select_input_device(&devs, Some("coreaudio:usb-gone"), Some("coreaudio:bi-1")).unwrap();
+        assert_eq!(missing.id, "coreaudio:bi-1");
+        assert!(missing.fell_back_from_missing);
+    }
+
+    #[test]
+    fn select_input_device_keeps_non_bt_default_and_prefers_builtin_when_no_default() {
+        let devs = vec![
+            mic("coreaudio:bt-1", "AirPods Pro", MicTransport::Bluetooth, true),
+            mic("coreaudio:usb-1", "USB Mic", MicTransport::Other, true),
+            mic("coreaudio:bi-1", "MacBook Air Mic", MicTransport::BuiltIn, true),
+        ];
+        let usb = select_input_device(&devs, None, Some("coreaudio:usb-1")).unwrap();
+        assert_eq!(usb.id, "coreaudio:usb-1");
+        assert!(!usb.avoided_bluetooth);
+
+        let no_default = select_input_device(&devs, None, None).unwrap();
+        assert_eq!(no_default.id, "coreaudio:bi-1");
     }
 }

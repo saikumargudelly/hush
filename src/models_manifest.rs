@@ -1028,6 +1028,9 @@ pub struct AppConfig {
     /// Character threshold for transient `NSPasteboard` + `Cmd+V` fallback (`0` disables).
     #[serde(default = "default_paste_fallback_chars")]
     pub paste_fallback_chars: usize,
+    /// Stable `cpal::DeviceId` string (`"coreaudio:<uid>"`); `None` = Auto (prefer built-in over Bluetooth).
+    #[serde(default)]
+    pub input_device_id: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -1041,6 +1044,7 @@ impl Default for AppConfig {
             auto_punctuation: true,
             builtin_loanwords: false,
             paste_fallback_chars: DEFAULT_PASTE_FALLBACK_CHARS,
+            input_device_id: None,
         }
     }
 }
@@ -1588,6 +1592,7 @@ mod tests {
             auto_punctuation: false,
             builtin_loanwords: false,
             paste_fallback_chars: 90,
+            input_device_id: Some("coreaudio:test-uid-123".into()),
         };
         save_config_to(&cfg_file, &cfg).unwrap();
         let raw = fs::read_to_string(&cfg_file).unwrap();
@@ -1595,7 +1600,12 @@ mod tests {
         assert!(raw.contains("romanize_output = false"));
         assert!(raw.contains("auto_punctuation = false"));
         assert!(raw.contains("paste_fallback_chars = 90"));
+        assert!(raw.contains("input_device_id = \"coreaudio:test-uid-123\""));
         let loaded = load_config_from(&cfg_file);
+        assert_eq!(
+            loaded.input_device_id.as_deref(),
+            Some("coreaudio:test-uid-123")
+        );
         assert_eq!(loaded.active_language.as_deref(), Some("te"));
         assert_eq!(loaded.installed_packs, vec!["ta-te-kn-ml.tzf"]);
         assert!(!loaded.auto_enter_on_silence);

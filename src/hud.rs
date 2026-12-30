@@ -25,7 +25,7 @@ use objc2_foundation::{
 use ringbuf::traits::Consumer;
 
 use crate::asr::{AsrCommand, AsrEvent, AsrWorker};
-use crate::audio::AudioCapture;
+use crate::audio::{AudioCapture, list_input_devices, resolve_active_mic, select_input_device};
 use crate::diag::UtteranceTrace;
 use crate::hotkey::{
     HotkeyAction, HotkeyListener, is_accessibility_trusted, prompt_accessibility_permission,
@@ -1396,6 +1396,35 @@ define_class!(
             }
         }
 
+        #[unsafe(method(onSelectMicrophone:))]
+        fn on_select_microphone(&self, sender: &NSMenuItem) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                let tag = sender.tag();
+                APP_STATE.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        if tag < 0 {
+                            state.config.input_device_id = None;
+                        } else if let Some(id) = state.mic_menu_ids.get(tag as usize) {
+                            state.config.input_device_id = Some(id.clone());
+                        }
+                        let _ = save_config(&state.config);
+                        state.rebuild_menu(mtm);
+                    }
+                });
+            }
+        }
+
+        #[unsafe(method(menuWillOpen:))]
+        fn menu_will_open(&self, menu: &NSMenu) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                APP_STATE.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.populate_mic_menu(menu, mtm);
+                    }
+                });
+            }
+        }
+
         #[unsafe(method(onToggleBuiltinLoanwords:))]
         fn on_toggle_builtin_loanwords(&self, _sender: Option<&AnyObject>) {
             if let Some(mtm) = MainThreadMarker::new() {
@@ -1652,6 +1681,7 @@ struct AppState {
     available_update: Option<ReleaseInfo>,
     checking_update: bool,
     dictionary_error: Option<String>,
+    mic_menu_ids: Vec<String>,
 }
 
 thread_local! {
@@ -1659,6 +1689,75 @@ thread_local! {
 }
 
 impl AppState {
+    fn populate_mic_menu(&mut self, submenu: &NSMenu, mtm: MainThreadMarker) {
+        submenu.removeAllItems();
+        let (devices, default_id) = list_input_devices();
+        let selected = select_input_device(
+            &devices,
+            self.config.input_device_id.as_deref(),
+            default_id.as_deref(),
+        );
+        let auto_label = match selected
+            .as_ref()
+            .and_then(|s| devices.iter().find(|d| d.id == s.id))
+        {
+            Some(info) if selected.as_ref().is_some_and(|s| s.avoided_bluetooth) => {
+                format!("Auto — Avoid Bluetooth ({})", info.name)
+            }
+            Some(info) => format!("Auto ({})", info.name),
+            None => "Auto — Avoid Bluetooth".to_string(),
+        };
+        let auto_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str(&auto_label),
+                Some(sel!(onSelectMicrophone:)),
+                &NSString::from_str(""),
+            )
+        };
+        auto_item.setTag(-1);
+        unsafe {
+            auto_item.setTarget(Some(&*self.handler));
+        }
+        auto_item.setState(if self.config.input_device_id.is_none() {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        submenu.addItem(&auto_item);
+
+        if !devices.is_empty() {
+            submenu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
+        self.mic_menu_ids.clear();
+        for (idx, dev) in devices.into_iter().enumerate() {
+            self.mic_menu_ids.push(dev.id.clone());
+            let title = if dev.transport == crate::audio::MicTransport::Bluetooth {
+                format!("{} (Bluetooth)", dev.name)
+            } else {
+                dev.name
+            };
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str(&title),
+                    Some(sel!(onSelectMicrophone:)),
+                    &NSString::from_str(""),
+                )
+            };
+            item.setTag(idx as isize);
+            unsafe {
+                item.setTarget(Some(&*self.handler));
+            }
+            item.setState(if self.config.input_device_id.as_deref() == Some(dev.id.as_str()) {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            submenu.addItem(&item);
+        }
+    }
+
     fn rebuild_menu(&self, mtm: MainThreadMarker) {
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
@@ -1728,6 +1827,29 @@ impl AppState {
             manage_item.setTarget(Some(&*self.handler));
         }
         menu.addItem(&manage_item);
+
+        let mic_title = match resolve_active_mic(self.config.input_device_id.as_deref()) {
+            Some((info, sel)) if sel.avoided_bluetooth => {
+                format!("Microphone: {} (Auto)", info.name)
+            }
+            Some((info, _)) => format!("Microphone: {}", info.name),
+            None => "Microphone".to_string(),
+        };
+        let mic_parent = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str(&mic_title),
+                None,
+                &NSString::from_str(""),
+            )
+        };
+        let mic_submenu = NSMenu::new(mtm);
+        mic_submenu.setAutoenablesItems(false);
+        unsafe {
+            let _: () = msg_send![&*mic_submenu, setDelegate: &*self.handler];
+        }
+        mic_parent.setSubmenu(Some(&mic_submenu));
+        menu.addItem(&mic_parent);
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -2332,7 +2454,8 @@ impl AppState {
         }
 
         let mic_start = Instant::now();
-        let (capture, mut cons) = match AudioCapture::start() {
+        let (capture, mut cons) =
+            match AudioCapture::start_with_device(self.config.input_device_id.as_deref()) {
             Ok(pair) => pair,
             Err(err) => {
                 eprintln!("[hush-audio] failed to start mic: {err}");
@@ -3269,6 +3392,7 @@ pub fn run() {
         available_update: None,
         checking_update: false,
         dictionary_error: None,
+        mic_menu_ids: Vec::new(),
     };
 
     if let (Some(active), Some(asr)) = (state.config.active_language.as_deref(), &state.asr) {
