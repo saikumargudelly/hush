@@ -399,10 +399,19 @@ fn open_system_settings(url_str: &str) {
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {}
 
+#[repr(C)]
+struct CGColor {
+    _private: [u8; 0],
+}
+
+unsafe impl objc2::RefEncode for CGColor {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGColor", &[]));
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGColorCreateSRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *mut c_void;
-    fn CGColorRelease(color: *mut c_void);
+    fn CGColorCreateSRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *mut CGColor;
+    fn CGColorRelease(color: *mut CGColor);
 }
 
 #[repr(C)]
@@ -473,7 +482,7 @@ unsafe impl Encode for CATransform3D {
     );
 }
 
-struct OwnedCgColor(*mut c_void);
+struct OwnedCgColor(*mut CGColor);
 
 impl OwnedCgColor {
     fn srgb(rgb: [f64; 3], alpha: f64) -> Self {
@@ -481,7 +490,7 @@ impl OwnedCgColor {
         Self(ptr)
     }
 
-    fn as_ptr(&self) -> *const c_void {
+    fn as_ptr(&self) -> *const CGColor {
         self.0
     }
 }
