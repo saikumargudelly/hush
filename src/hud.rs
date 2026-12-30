@@ -50,6 +50,103 @@ const LANG_WIN_HEIGHT: f64 = 520.0;
 const MAX_RECENT_DICTATIONS: usize = 5;
 const LAUNCH_AGENT_LABEL: &str = "com.saikumargudelly.hush";
 
+#[cfg(debug_assertions)]
+fn debug_save_clips_dir() -> Option<PathBuf> {
+    let val = std::env::var_os("HUSH_DEBUG_SAVE_CLIPS_DIR")?;
+    if val.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(val))
+}
+
+#[cfg(debug_assertions)]
+fn write_wav_pcm16(path: &std::path::Path, samples: &[i16], sample_rate: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let data_len = (samples.len() as u32)
+        .checked_mul(2)
+        .ok_or_else(|| std::io::Error::other("clip exceeds WAV size limit"))?;
+    let riff_len = 36u32
+        .checked_add(data_len)
+        .ok_or_else(|| std::io::Error::other("clip exceeds RIFF size limit"))?;
+    let mut file = fs::File::create(path)?;
+    file.write_all(b"RIFF")?;
+    file.write_all(&riff_len.to_le_bytes())?;
+    file.write_all(b"WAVE")?;
+    file.write_all(b"fmt ")?;
+    file.write_all(&16u32.to_le_bytes())?; // PCM fmt chunk size
+    file.write_all(&1u16.to_le_bytes())?; // PCM format
+    file.write_all(&1u16.to_le_bytes())?; // mono
+    file.write_all(&sample_rate.to_le_bytes())?;
+    file.write_all(&(sample_rate * 2).to_le_bytes())?; // byte rate
+    file.write_all(&2u16.to_le_bytes())?; // block align
+    file.write_all(&16u16.to_le_bytes())?; // bits per sample
+    file.write_all(b"data")?;
+    file.write_all(&data_len.to_le_bytes())?;
+    for &s in samples {
+        file.write_all(&s.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn save_debug_clip_and_manifest(
+    dir: &std::path::Path,
+    session_id: u64,
+    lang: &str,
+    samples: &[i16],
+) {
+    use std::io::Write;
+    static MANIFEST_LOCK: Mutex<()> = Mutex::new(());
+
+    if let Err(err) = fs::create_dir_all(dir) {
+        eprintln!("[hush-clip] create {}: {err}", dir.display());
+        return;
+    }
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let safe_lang: String = lang
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    let filename = format!("clip-{session_id:04}-{safe_lang}-{ts_ms}.wav");
+    let wav_path = dir.join(&filename);
+    if let Err(err) = write_wav_pcm16(&wav_path, samples, 16_000) {
+        eprintln!("[hush-clip] write {}: {err}", wav_path.display());
+        return;
+    }
+    let Ok(_guard) = MANIFEST_LOCK.lock() else {
+        return;
+    };
+    let manifest_path = dir.join("manifest.toml");
+    let mut file = match fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&manifest_path)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("[hush-clip] open {}: {err}", manifest_path.display());
+            return;
+        }
+    };
+    let escaped_file = filename.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped_lang = lang.replace('\\', "\\\\").replace('"', "\\\"");
+    if let Err(err) = write!(
+        file,
+        "\n[[case]]\naudio = \"{escaped_file}\"\nref = \"\"\nlang = \"{escaped_lang}\"\ntag = \"\"\n"
+    ) {
+        eprintln!("[hush-clip] append {}: {err}", manifest_path.display());
+        return;
+    }
+    eprintln!(
+        "[hush-clip] saved {} ({:.2}s)",
+        wav_path.display(),
+        samples.len() as f64 / 16_000.0
+    );
+}
+
 fn launch_agent_plist_path() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -2275,6 +2372,9 @@ impl AppState {
         self.hud_view.set_rms_handle(Some(capture.rms_handle()));
         self.audio = Some(capture);
 
+        #[cfg(debug_assertions)]
+        let debug_clip_lang = active_lang.clone();
+
         if let Some(asr) = &self.asr {
             let postprocess = PostProcessOptions {
                 remove_fillers: self.config.remove_fillers,
@@ -2298,6 +2398,10 @@ impl AppState {
         let join = thread::Builder::new()
             .name("hush-audio-pump".into())
             .spawn(move || {
+                #[cfg(debug_assertions)]
+                let mut debug_clip_samples: Option<(PathBuf, Vec<i16>)> =
+                    debug_save_clips_dir().map(|dir| (dir, Vec::with_capacity(16_000 * 8)));
+
                 let mut batch = Vec::with_capacity(1024);
                 let mut logged_first_pcm = false;
                 let mut logged_first_nonzero = false;
@@ -2324,6 +2428,10 @@ impl AppState {
                 while !stop_thread.load(Ordering::Acquire) {
                     while let Some(s) = cons.try_pop() {
                         record_sample(s);
+                        #[cfg(debug_assertions)]
+                        if let Some((_, buf)) = &mut debug_clip_samples {
+                            buf.push(s);
+                        }
                         batch.push(s);
                         if batch.len() >= 640 {
                             break;
@@ -2343,6 +2451,10 @@ impl AppState {
                 // Flush any remaining samples captured before stop.
                 while let Some(s) = cons.try_pop() {
                     record_sample(s);
+                    #[cfg(debug_assertions)]
+                    if let Some((_, buf)) = &mut debug_clip_samples {
+                        buf.push(s);
+                    }
                     batch.push(s);
                 }
                 if !batch.is_empty() {
@@ -2350,6 +2462,12 @@ impl AppState {
                         session_id,
                         samples: batch,
                     });
+                }
+                #[cfg(debug_assertions)]
+                if let Some((dir, buf)) = debug_clip_samples
+                    && !buf.is_empty()
+                {
+                    save_debug_clip_and_manifest(&dir, session_id, &debug_clip_lang, &buf);
                 }
             })
             .ok();
